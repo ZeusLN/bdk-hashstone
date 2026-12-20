@@ -92,6 +92,10 @@ Before activation, mempool policy refuses the P-521 spend. After activation,
 draft 4 must confirm and both draft 6 signing configurations must fail the
 signature size check. These heights are local to the test.
 
+The draft 4 run also spends a separate two-leaf wallet through a
+`multi_mr(3,...)` fallback. Three signers exchange serialized PSBTs.
+The fallback requires secp256k1, P-521 and stateless SHRINCS together.
+
 `tests/p2mr_p521_regtest.rs` (ignored by default, `--features p521-draft4`) spends through all three leaves on an rbitcoin regtest node that enforces P-521 keys, and `tests/p2mr_shrincsnet.rs` (ignored by default) spends from a funded wallet on [SHRINCSnet](https://shrincsnet.com/): ECC and SHRINCS spends are accepted, and the P-521 spend is refused as non-standard, because SHRINCSnet does not enforce bip-p521-tapscript. `examples/shrincsnet.rs` is a small command-line wallet for SHRINCSnet. The file headers say how to run them.
 
 `tests/p2mr_vectors.rs` and `crates/shrincs/tests/node_vectors.rs` check addresses, signature hashes and signatures against the Hashcover node's test vectors. `tests/p2mr.rs` spends both paths through a PSBT. See `tests/data/README.md` for where the vectors come from.

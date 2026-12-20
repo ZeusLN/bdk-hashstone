@@ -191,3 +191,91 @@ fn p521_activation() {
     }
     node.stop();
 }
+
+#[cfg(feature = "p521-draft4")]
+#[test]
+#[ignore = "requires bitcoin-dev #120, see module docs"]
+fn three_signer_fallback() {
+    use bdk_wallet::bitcoin::{FeeRate, Network, NetworkKind, Psbt};
+    use bdk_wallet::p2mr::{self, MrKey};
+    use bdk_wallet::shrincs::ShrincsSigner;
+
+    // Cross the PSBT wire boundary before each signer and the finalizer.
+    fn transfer(psbt: &Psbt) -> Psbt {
+        let received = Psbt::deserialize(&psbt.serialize()).unwrap();
+        assert_eq!(&received, psbt);
+        received
+    }
+
+    let node = Node::start();
+    let keys = p521::keys();
+    let (ecc, backup) = p521::accounts(&keys);
+    let shrincs = keys.shrincs.public_key();
+    // Use a separate root for the primary. None of the fallback signers
+    // should be able to satisfy the single-key leaf.
+    let primary = p2mr::p521_account_xpub(
+        &p2mr::p521_master(&[0x24; 64]).unwrap(),
+        NetworkKind::Test,
+        0,
+    )
+    .unwrap();
+    let descriptor = |chain| {
+        format!(
+            "mr({{pk_mr(p521({primary}/{chain}/*)),multi_mr(3,{ecc}/{chain}/*,p521({backup}/{chain}/*),shrincs({shrincs}))}})"
+        )
+    };
+    let mut wallet = Wallet::create(descriptor(0), descriptor(1))
+        .network(Network::Regtest)
+        .create_wallet_no_persist()
+        .unwrap();
+    let funding = wallet
+        .peek_address(KeychainKind::External, 0)
+        .script_pubkey();
+    node.mine(&mut wallet, 1, &funding);
+    node.mine(&mut wallet, ACTIVATION - 2, Script::from_bytes(&[0x51]));
+    assert!(node.active());
+
+    let to = wallet
+        .peek_address(KeychainKind::External, 1)
+        .script_pubkey();
+    let mut builder = wallet.build_tx();
+    builder
+        .add_recipient(to, Amount::from_sat(1_000_000))
+        .fee_rate(FeeRate::from_sat_per_vb(2).unwrap());
+    let mut psbt = transfer(&builder.finish().unwrap());
+    assert_eq!(psbt.inputs.len(), 1);
+    let ecc = p2mr::sign_ecc_xpriv(&mut psbt, &keys.ecc_master, &[1; 32]).unwrap();
+    assert_eq!(ecc.len(), 1);
+    let mut psbt = transfer(&psbt);
+    let backup = p2mr::sign_p521_xpriv(&mut psbt, &keys.p521_master, &[2; 32]).unwrap();
+    assert_eq!(backup.len(), 1);
+    let mut psbt = transfer(&psbt);
+    assert!(!wallet.finalize_psbt(&mut psbt.clone()).unwrap());
+    let mut signer = ShrincsSigner::stateless(keys.shrincs);
+    assert_eq!(p2mr::sign_shrincs(&mut psbt, &mut signer).unwrap().len(), 1);
+    let mut psbt = transfer(&psbt);
+    assert!(wallet.finalize_psbt(&mut psbt).unwrap());
+    let spend = p2mr::verify_finalized_psbt_input(&psbt, 0).unwrap();
+    assert!(matches!(
+        spend.leaf.keys(),
+        [MrKey::Ecc(_), MrKey::P521(_), MrKey::Shrincs(_)]
+    ));
+    let tx = psbt.extract_tx().unwrap();
+    // Signature arguments are consumed in reverse witness order.
+    for (i, reason) in [
+        "Invalid SHRINCS signature",
+        "Invalid P-521 signature",
+        "Invalid Schnorr signature",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let mut bad = tx.clone();
+        let mut stack = bad.input[0].witness.to_vec();
+        stack[i][32] ^= 1;
+        bad.input[0].witness = Witness::from_slice(&stack);
+        node.reject(&bad, reason);
+    }
+    node.confirm(&mut wallet, &tx);
+    node.stop();
+}

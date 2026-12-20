@@ -12,9 +12,9 @@ use bdk_wallet::shrincs::{self, ShrincsSigner, Structure};
 const SEED: [u8; 64] = [0x42; 64];
 
 pub(super) struct Keys {
-    ecc_master: Xpriv,
-    p521_master: p2mr::p521_hd::hd::Node<p2mr::p521_hd::SigningKey>,
-    shrincs: shrincs::SecretKey,
+    pub(super) ecc_master: Xpriv,
+    pub(super) p521_master: p2mr::p521_hd::hd::Node<p2mr::p521_hd::SigningKey>,
+    pub(super) shrincs: shrincs::SecretKey,
 }
 
 pub(super) fn keys() -> Keys {
@@ -34,12 +34,17 @@ pub(super) fn keys() -> Keys {
     }
 }
 
-pub(super) fn wallet(keys: &Keys) -> Wallet {
+pub(super) fn accounts(keys: &Keys) -> (String, String) {
     let secp = Secp256k1::new();
     let path = DerivationPath::from_str("m/360'/1'/0'").unwrap();
     let xpub = Xpub::from_priv(&secp, &keys.ecc_master.derive_priv(&secp, &path).unwrap());
     let ecc = format!("[{}/360'/1'/0']{xpub}", keys.ecc_master.fingerprint(&secp));
     let p521 = p2mr::p521_account_xpub(&keys.p521_master, NetworkKind::Test, 0).unwrap();
+    (ecc, p521)
+}
+
+pub(super) fn wallet(keys: &Keys) -> Wallet {
+    let (ecc, p521) = accounts(keys);
     let (desc, change) = p2mr::wallet_descriptors_p521(&ecc, &p521, &keys.shrincs.public_key());
     Wallet::create(desc, change)
         .network(Network::Regtest)
