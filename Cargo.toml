@@ -16,6 +16,12 @@ std = ["bitcoin/std", "bitcoin/secp-recovery", "bech32/std"]
 no-std = ["bech32/alloc"]
 compiler = []
 trace = []
+# Sign, verify and derive P-521 keys with libp521 draft 4 (132-byte signatures) instead of
+# draft 6 (131 bytes). See `descriptor::p521`.
+p521-draft4 = []
+# Derive P-521 HD keys (and read extended keys) with libp521 draft 4 while signing with draft 6:
+# for a network that moves from draft 4 to draft 6 signatures at some height.
+p521-hd-draft4 = []
 
 serde = ["actual-serde", "bitcoin/serde"]
 rand = ["bitcoin/rand"]
@@ -24,6 +30,8 @@ base64 = ["bitcoin/base64"]
 [dependencies]
 bech32 = { version = "0.11.0", default-features = false }
 bitcoin = { version = "0.32.6", default-features = false }
+# P-521 (Hashstone): libp521 drafts 4 and 6 in Rust, pinned by commit.
+p521-bitcoin = { git = "https://github.com/darioAnongba/libp521-rs", rev = "b0ebfb30214c458ed277214ae7bb60de092d40e4" }
 
 # Do NOT use this as a feature! Use the `serde` feature instead.
 actual-serde = { package = "serde", version = "1.0.103", optional = true }

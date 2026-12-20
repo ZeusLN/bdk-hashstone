@@ -33,6 +33,7 @@ use crate::{
 
 mod bare;
 pub mod mr;
+pub mod p521;
 mod segwitv0;
 mod sh;
 mod sortedmulti;
@@ -41,6 +42,7 @@ mod tr;
 // Descriptor Exports
 pub use self::bare::{Bare, Pkh};
 pub use self::mr::{Mr, MrKey, MrLeaf, MrLeafInfo, MrTree, ShrincsPk};
+pub use self::p521::{P521DescriptorKey, P521KeyOrigin, P521Pk, P521Xpub};
 pub use self::segwitv0::{Wpkh, Wsh, WshInner};
 pub use self::sh::{Sh, ShInner};
 pub use self::sortedmulti::SortedMultiVec;
@@ -649,7 +651,10 @@ impl Descriptor<DescriptorPublicKey> {
     pub fn is_deriveable(&self) -> bool { self.has_wildcard() }
 
     /// Whether or not the descriptor has any wildcards i.e. `/*`.
-    pub fn has_wildcard(&self) -> bool { self.for_any_key(|key| key.has_wildcard()) }
+    pub fn has_wildcard(&self) -> bool {
+        self.for_any_key(|key| key.has_wildcard())
+            || matches!(self, Descriptor::Mr(mr) if mr.has_p521_wildcard())
+    }
 
     /// Replaces all wildcards (i.e. `/*`) in the descriptor with a particular derivation index,
     /// turning it into a *definite* descriptor.
@@ -672,7 +677,17 @@ impl Descriptor<DescriptorPublicKey> {
 
             translate_hash_clone!(DescriptorPublicKey, DescriptorPublicKey, ConversionError);
         }
-        self.translate_pk(&mut Derivator(index))
+        // P-521 keys in mr() are not `DescriptorPublicKey`s, so the translator never sees them:
+        // resolve their wildcards at the same index first.
+        let p521_derived;
+        let this = match self {
+            Descriptor::Mr(mr) if mr.has_p521_wildcard() => {
+                p521_derived = Descriptor::Mr(mr.p521_at_derivation_index(index)?);
+                &p521_derived
+            }
+            _ => self,
+        };
+        this.translate_pk(&mut Derivator(index))
             .map_err(|e| e.expect_translator_err("No Context errors while translating"))
     }
 

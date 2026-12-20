@@ -1195,14 +1195,32 @@ fn update_item_with_descriptor_helper<F: PsbtFields>(
         if let Descriptor::Mr(mr_derived) = &derived {
             let leaves_derived = mr_derived.leaves();
             let leaves_xpk = mr_xpk.leaf_ecc_keys();
+            let leaves_p521 = mr_xpk.leaf_p521_keys();
             debug_assert_eq!(leaves_derived.len(), leaves_xpk.len());
 
-            for (info, leaf_keys) in leaves_derived.iter().zip(leaves_xpk.iter()) {
+            for ((info, leaf_keys), leaf_p521) in
+                leaves_derived.iter().zip(leaves_xpk.iter()).zip(leaves_p521.iter())
+            {
                 // Only inputs have the fields of a spend.
                 if item.tap_scripts().is_some() {
                     item.proprietary().insert(
                         descriptor::mr::psbt_leaf_script_key(&info.control_block),
                         info.script.to_bytes(),
+                    );
+                }
+
+                // P-521 keys: libp521 HD origins, which BIP 32 fields cannot hold.
+                for (derived_key, orig_key) in info.leaf.keys().iter().zip(leaf_p521.iter()) {
+                    let (pk, key) = match (derived_key.p521(), orig_key) {
+                        (Some(pk), Some(key)) if key.has_origin() => (pk, key),
+                        _ => continue,
+                    };
+                    let path = key
+                        .full_derivation_path()
+                        .ok_or(descriptor::ConversionError::MultiKey)?;
+                    item.proprietary().insert(
+                        descriptor::mr::psbt_p521_origin_key(pk),
+                        descriptor::mr::encode_p521_origin(key.master_fingerprint(), &path),
                     );
                 }
 

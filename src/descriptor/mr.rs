@@ -1,18 +1,22 @@
 // SPDX-License-Identifier: CC0-1.0
 
-//! Pay-to-Merkle-Root (P2MR) descriptors with secp256k1 and SHRINCS keys.
+//! Pay-to-Merkle-Root (P2MR) descriptors with secp256k1, SHRINCS and P-521 keys.
 //!
 //! A P2MR output ([BIP 360]) is a witness program of version 2 (`OP_2 <32-byte Merkle root>`)
 //! with no internal key and no key path. Every leaf uses standard Tapscript leaf version `0xc0`,
 //! and its control block starts with `0xc1` followed by `32 * m` bytes of Merkle branch
 //! (`0 <= m <= 128`, so single-leaf trees with `m = 0` are valid).
 //!
-//! Two key kinds are supported, without key-type bytes:
+//! Three key kinds are supported, without key-type bytes (the length tells them apart):
 //!
 //! | Key | Syntax | Bytes in script | Opcodes | `key_version` |
 //! |:--|:--|:--|:--|:--|
 //! | ECC | `<64 hex>` | 32-byte x-only secp256k1 key | `OP_CHECKSIG` / `OP_CHECKSIGADD` | `0x00` |
 //! | SHRINCS | `shrincs(<96 hex>)` | 48-byte [SHRINCS] key | `OP_CHECKSHRINCS` / `OP_CHECKSHRINCSADD` | `0x03` |
+//! | P-521 | `p521(KEY)` | 66-byte packed66 P-521 key | `OP_CHECKSIG` / `OP_CHECKSIGADD` | `0x04` |
+//!
+//! P-521 keys follow bip-p521-tapscript (Hashstone). `KEY` is a packed66 key or a libp521
+//! extended public key with a path and wildcard; see [`super::p521`].
 //!
 //! Neither is a miniscript context, so a leaf is one of two fixed templates, a [`MrLeaf`]:
 //!
@@ -46,7 +50,7 @@
 //! [BIP 360]: https://github.com/bitcoin/bips/blob/master/bip-0360.mediawiki
 //! [SHRINCS]: https://github.com/SHRINCS/shrincs-bip
 
-use core::convert::TryFrom;
+use core::convert::{TryFrom, TryInto};
 use core::fmt;
 use core::str::FromStr;
 
@@ -60,7 +64,10 @@ use bitcoin::{Address, Network, Script, ScriptBuf, Weight, WitnessProgram, Witne
 use sync::Arc;
 
 use super::checksum::{self, verify_checksum};
-use super::key::DefiniteDescriptorKey;
+use super::key::{ConversionError, DefiniteDescriptorKey};
+pub use super::p521::{
+    P521DescriptorKey, P521Pk, P2MR_KEY_VERSION_P521, P521_PUBLIC_KEY_SIZE, P521_SIGNATURE_SIZE,
+};
 use crate::miniscript::context::ScriptContextError;
 use crate::policy::semantic::Policy;
 use crate::policy::Liftable;
@@ -100,13 +107,54 @@ pub const MR_MAX_DEPTH: usize = 128;
 /// * [`PSBT_P2MR_LEAF_SCRIPT_SUBTYPE`]: the key data is the control block of a leaf (the byte
 ///   `0xc1`, then the Merkle branch), the value is the leaf script. This is
 ///   `PSBT_IN_TAP_LEAF_SCRIPT` of BIP 371 for a control block without an internal key.
-/// * [`PSBT_P2MR_SIG_SUBTYPE`]: the key data is the public key as the script pushes it (32 or 48
-///   bytes), then the 32-byte leaf hash; the value is the signature as it goes in the witness.
+/// * [`PSBT_P2MR_SIG_SUBTYPE`]: the key data is the public key as the script pushes it (32, 48 or
+///   66 bytes), then the 32-byte leaf hash; the value is the signature as it goes in the witness.
+/// * [`PSBT_P2MR_P521_ORIGIN_SUBTYPE`] (inputs and outputs): the key data is a 66-byte P-521 key,
+///   the value is the libp521 fingerprint of its root key (4 bytes), then each index of the path
+///   from the root as a 4-byte little-endian integer. This is `PSBT_IN_TAP_BIP32_DERIVATION`
+///   without the leaf hashes, for libp521 HD keys, which BIP 32 fields cannot hold.
 pub const PSBT_P2MR_PREFIX: &[u8] = b"p2mr";
 /// The PSBT proprietary subtype of a P2MR leaf script. See [`PSBT_P2MR_PREFIX`].
 pub const PSBT_P2MR_LEAF_SCRIPT_SUBTYPE: u8 = 0x00;
 /// The PSBT proprietary subtype of a P2MR signature. See [`PSBT_P2MR_PREFIX`].
 pub const PSBT_P2MR_SIG_SUBTYPE: u8 = 0x01;
+/// The PSBT proprietary subtype of the origin of a P-521 key. See [`PSBT_P2MR_PREFIX`].
+///
+/// PROVISIONAL (bdk-hashstone): a field of this fork only, until a PSBT extension for libp521 HD
+/// keys is specified.
+pub const PSBT_P2MR_P521_ORIGIN_SUBTYPE: u8 = 0x02;
+
+/// The PSBT proprietary key under which the origin of the P-521 key `pk` is stored.
+pub fn psbt_p521_origin_key(pk: &P521Pk) -> bitcoin::psbt::raw::ProprietaryKey {
+    bitcoin::psbt::raw::ProprietaryKey {
+        prefix: PSBT_P2MR_PREFIX.to_vec(),
+        subtype: PSBT_P2MR_P521_ORIGIN_SUBTYPE,
+        key: pk.as_bytes().to_vec(),
+    }
+}
+
+/// Encodes a P-521 key origin as the value of [`psbt_p521_origin_key`].
+pub fn encode_p521_origin(fingerprint: [u8; 4], path: &[u32]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(4 + 4 * path.len());
+    out.extend_from_slice(&fingerprint);
+    for index in path {
+        out.extend_from_slice(&index.to_le_bytes());
+    }
+    out
+}
+
+/// Decodes the value of [`psbt_p521_origin_key`]. `None` if it is malformed.
+pub fn decode_p521_origin(value: &[u8]) -> Option<([u8; 4], Vec<u32>)> {
+    if value.len() < 4 || value.len() % 4 != 0 {
+        return None;
+    }
+    let fingerprint = value[..4].try_into().ok()?;
+    let path = value[4..]
+        .chunks_exact(4)
+        .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        .collect();
+    Some((fingerprint, path))
+}
 
 fn parse_hex<const N: usize>(s: &str) -> Option<[u8; N]> {
     let b = s.as_bytes();
@@ -183,13 +231,15 @@ impl FromStr for ShrincsPk {
 /// A public key in a P2MR leaf.
 ///
 /// A new kind of key may be added in a future version: match with a wildcard arm, or use the
-/// accessors ([`MrKey::secp256k1`], [`MrKey::shrincs`], [`MrKey::key_version`]).
+/// accessors ([`MrKey::secp256k1`], [`MrKey::shrincs`], [`MrKey::p521`], [`MrKey::key_version`]).
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum MrKey {
     /// A 32-byte x-only secp256k1 key.
     Ecc(XOnlyPublicKey),
     /// A 48-byte SHRINCS key.
     Shrincs(ShrincsPk),
+    /// A 66-byte packed66 P-521 key, checked by `OP_CHECKSIG*` (bip-p521-tapscript).
+    P521(P521Pk),
 }
 
 impl MrKey {
@@ -200,6 +250,7 @@ impl MrKey {
         match self {
             MrKey::Ecc(..) => P2MR_KEY_VERSION_ECC,
             MrKey::Shrincs(..) => P2MR_KEY_VERSION_SHRINCS,
+            MrKey::P521(..) => P2MR_KEY_VERSION_P521,
         }
     }
 
@@ -207,7 +258,7 @@ impl MrKey {
     pub fn shrincs(&self) -> Option<&ShrincsPk> {
         match self {
             MrKey::Shrincs(pk) => Some(pk),
-            MrKey::Ecc(..) => None,
+            MrKey::Ecc(..) | MrKey::P521(..) => None,
         }
     }
 
@@ -215,15 +266,28 @@ impl MrKey {
     pub fn secp256k1(&self) -> Option<&XOnlyPublicKey> {
         match self {
             MrKey::Ecc(pk) => Some(pk),
-            MrKey::Shrincs(..) => None,
+            MrKey::Shrincs(..) | MrKey::P521(..) => None,
         }
     }
+
+    /// The P-521 key, if the key has one.
+    pub fn p521(&self) -> Option<&P521Pk> {
+        match self {
+            MrKey::P521(pk) => Some(pk),
+            MrKey::Ecc(..) | MrKey::Shrincs(..) => None,
+        }
+    }
+
+    /// Whether the key is checked with `OP_CHECKSIG` / `OP_CHECKSIGADD` (secp256k1 and P-521)
+    /// rather than `OP_CHECKSHRINCS` / `OP_CHECKSHRINCSADD`.
+    pub fn uses_checksig(&self) -> bool { !matches!(self, MrKey::Shrincs(..)) }
 
     /// The size of the key as pushed in script, excluding the push opcode.
     pub fn encoded_len(&self) -> usize {
         match self {
             MrKey::Ecc(..) => SECP256K1_PUBLIC_KEY_SIZE,
             MrKey::Shrincs(..) => SHRINCS_PUBLIC_KEY_SIZE,
+            MrKey::P521(..) => P521_PUBLIC_KEY_SIZE,
         }
     }
 
@@ -232,15 +296,18 @@ impl MrKey {
         match self {
             MrKey::Ecc(pk) => pk.serialize().to_vec(),
             MrKey::Shrincs(pk) => pk.as_bytes().to_vec(),
+            MrKey::P521(pk) => pk.as_bytes().to_vec(),
         }
     }
 
     /// Parses a key as pushed in a leaf script (`32` bytes for an x-only secp256k1 key, `48` bytes
-    /// for a SHRINCS key). Returns `None` for keys of any other size or invalid x-only keys.
+    /// for a SHRINCS key, `66` bytes for a P-521 key). Returns `None` for keys of any other size
+    /// or keys which are not valid points.
     pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
         match bytes.len() {
             SECP256K1_PUBLIC_KEY_SIZE => XOnlyPublicKey::from_slice(bytes).ok().map(MrKey::Ecc),
             SHRINCS_PUBLIC_KEY_SIZE => ShrincsPk::from_slice(bytes).map(MrKey::Shrincs),
+            P521_PUBLIC_KEY_SIZE => P521Pk::from_slice(bytes).map(MrKey::P521),
             _ => None,
         }
     }
@@ -249,11 +316,13 @@ impl MrKey {
     /// prefix, assuming SHRINCS signatures (including their optional sighash type byte) are at most
     /// `shrincs_sig_size` bytes.
     ///
-    /// An ECC signature is counted with an explicit sighash type byte (`65` bytes).
+    /// ECC and P-521 signatures are counted with an explicit sighash type byte (`65` bytes, and
+    /// [`P521_SIGNATURE_SIZE`]` + 1`).
     pub fn max_sig_size(&self, shrincs_sig_size: usize) -> usize {
         match self {
             MrKey::Ecc(..) => SECP256K1_SIGNATURE_SIZE + 1,
             MrKey::Shrincs(..) => shrincs_sig_size,
+            MrKey::P521(..) => P521_SIGNATURE_SIZE + 1,
         }
     }
 
@@ -281,12 +350,23 @@ impl fmt::Display for MrKey {
         match self {
             MrKey::Ecc(pk) => write!(f, "{}", pk),
             MrKey::Shrincs(pk) => write!(f, "shrincs({})", pk),
+            MrKey::P521(pk) => write!(f, "p521({})", pk),
         }
     }
 }
 
 impl fmt::Debug for MrKey {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { fmt::Display::fmt(self, f) }
+}
+
+// The opcode that checks `key` in a leaf: the first key's opcode, or the `ADD` form after it.
+fn leaf_opcode(key: &MrKey, first: bool) -> Opcode {
+    match (key.uses_checksig(), first) {
+        (true, true) => OP_CHECKSIG,
+        (true, false) => OP_CHECKSIGADD,
+        (false, true) => OP_CHECKSHRINCS,
+        (false, false) => OP_CHECKSHRINCSADD,
+    }
 }
 
 fn leaf_script_size(encoded_lens: impl Iterator<Item = usize>, k: Option<usize>) -> usize {
@@ -407,12 +487,7 @@ impl MrLeaf {
         let mut builder = script::Builder::new();
         for (i, key) in self.keys.iter().enumerate() {
             let push = PushBytesBuf::try_from(key.to_bytes()).expect("keys are short");
-            let op = match (key, i == 0) {
-                (MrKey::Ecc(..), true) => OP_CHECKSIG,
-                (MrKey::Ecc(..), false) => OP_CHECKSIGADD,
-                (MrKey::Shrincs(..), true) => OP_CHECKSHRINCS,
-                (MrKey::Shrincs(..), false) => OP_CHECKSHRINCSADD,
-            };
+            let op = leaf_opcode(key, i == 0);
             builder = builder.push_slice(push).push_opcode(op);
         }
         if let Some(k) = self.k {
@@ -487,12 +562,7 @@ impl MrLeaf {
                 }
                 Instruction::Op(..) => return None,
             };
-            let expected = match (&key, keys.is_empty()) {
-                (MrKey::Ecc(..), true) => OP_CHECKSIG,
-                (MrKey::Ecc(..), false) => OP_CHECKSIGADD,
-                (MrKey::Shrincs(..), true) => OP_CHECKSHRINCS,
-                (MrKey::Shrincs(..), false) => OP_CHECKSHRINCSADD,
-            };
+            let expected = leaf_opcode(&key, keys.is_empty());
             if instructions.next()?.ok()?.opcode()? != expected {
                 return None;
             }
@@ -526,10 +596,13 @@ impl MrLeaf {
             .keys
             .into_iter()
             .map(|k| match k {
-                MrTreeKey::Ecc(pk) => MrKey::Ecc(pk),
-                MrTreeKey::Shrincs(pk) => MrKey::Shrincs(pk),
+                MrTreeKey::Ecc(pk) => Ok(MrKey::Ecc(pk)),
+                MrTreeKey::Shrincs(pk) => Ok(MrKey::Shrincs(pk)),
+                MrTreeKey::P521(key) => key.definite_key().map(MrKey::P521).ok_or_else(|| {
+                    Error::Unexpected(format!("P-521 key `{}` is not concrete", key))
+                }),
             })
-            .collect();
+            .collect::<Result<_, _>>()?;
         match leaf.k {
             None => Ok(Self::single(keys.into_iter().next().expect("single leaf has 1 key"))),
             Some(k) => Self::multi(k, keys),
@@ -684,6 +757,7 @@ pub struct MrLeafInfo<'a> {
 enum MrTreeKey<Pk> {
     Ecc(Pk),
     Shrincs(ShrincsPk),
+    P521(P521DescriptorKey),
 }
 
 impl<Pk: fmt::Display> fmt::Display for MrTreeKey<Pk> {
@@ -691,6 +765,7 @@ impl<Pk: fmt::Display> fmt::Display for MrTreeKey<Pk> {
         match self {
             MrTreeKey::Ecc(pk) => pk.fmt(f),
             MrTreeKey::Shrincs(pk) => write!(f, "shrincs({})", pk),
+            MrTreeKey::P521(key) => write!(f, "p521({})", key),
         }
     }
 }
@@ -705,11 +780,16 @@ impl<Pk> MrTreeKey<Pk> {
                 return Err(Error::Unexpected("shrincs() takes exactly one key".to_string()));
             }
             expression::terminal(&tree.args[0], ShrincsPk::from_str).map(MrTreeKey::Shrincs)
+        } else if tree.name == "p521" {
+            if tree.args.len() != 1 {
+                return Err(Error::Unexpected("p521() takes exactly one key".to_string()));
+            }
+            expression::terminal(&tree.args[0], P521DescriptorKey::from_str).map(MrTreeKey::P521)
         } else if tree.args.is_empty() {
             expression::terminal(tree, parse_ecc).map(MrTreeKey::Ecc)
         } else {
             Err(Error::Unexpected(format!(
-                "{}[#{} args] while parsing a P2MR key: expected a key or shrincs(KEY)",
+                "{}[#{} args] while parsing a P2MR key: expected a key, shrincs(KEY) or p521(KEY)",
                 tree.name,
                 tree.args.len()
             )))
@@ -720,6 +800,7 @@ impl<Pk> MrTreeKey<Pk> {
         match self {
             MrTreeKey::Ecc(..) => SECP256K1_PUBLIC_KEY_SIZE,
             MrTreeKey::Shrincs(..) => SHRINCS_PUBLIC_KEY_SIZE,
+            MrTreeKey::P521(..) => P521_PUBLIC_KEY_SIZE,
         }
     }
 
@@ -727,6 +808,7 @@ impl<Pk> MrTreeKey<Pk> {
         match self {
             MrTreeKey::Ecc(..) => SECP256K1_SIGNATURE_SIZE + 1,
             MrTreeKey::Shrincs(..) => shrincs_sig_size,
+            MrTreeKey::P521(..) => P521_SIGNATURE_SIZE + 1,
         }
     }
 }
@@ -790,6 +872,7 @@ impl<Pk: MiniscriptKey> MrTreeNode<Pk> {
                 let keys = leaf.keys().iter().map(|k| match k {
                     MrKey::Ecc(xonly) => MrTreeKey::Ecc(Pk::from(*xonly)),
                     MrKey::Shrincs(pk) => MrTreeKey::Shrincs(*pk),
+                    MrKey::P521(pk) => MrTreeKey::P521(P521DescriptorKey::from(*pk)),
                 }).collect();
                 MrTreeNode::Leaf(Arc::new(MrTreeLeaf { k: leaf.k, keys }))
             }
@@ -813,6 +896,10 @@ impl<Pk: MiniscriptKey> MrTreeNode<Pk> {
                             None => return Ok(None),
                         },
                         MrTreeKey::Shrincs(pk) => keys.push(MrKey::Shrincs(*pk)),
+                        MrTreeKey::P521(key) => match key.definite_key() {
+                            Some(pk) => keys.push(MrKey::P521(pk)),
+                            None => return Ok(None),
+                        },
                     }
                 }
                 let concrete = match leaf.k {
@@ -860,7 +947,7 @@ impl<Pk: MiniscriptKey> MrTreeNode<Pk> {
         match self {
             MrTreeNode::Leaf(leaf) => leaf.keys.iter().all(|key| match key {
                 MrTreeKey::Ecc(pk) => pred(pk),
-                MrTreeKey::Shrincs(..) => true,
+                MrTreeKey::Shrincs(..) | MrTreeKey::P521(..) => true,
             }),
             MrTreeNode::Branch(l, r) => l.for_each_key(pred) && r.for_each_key(pred),
         }
@@ -876,12 +963,43 @@ impl<Pk: MiniscriptKey> MrTreeNode<Pk> {
                 let keys = leaf.keys.iter().map(|key| match key {
                     MrTreeKey::Ecc(pk) => t.pk(pk).map(MrTreeKey::Ecc),
                     MrTreeKey::Shrincs(pk) => Ok(MrTreeKey::Shrincs(*pk)),
+                    MrTreeKey::P521(key) => Ok(MrTreeKey::P521(key.clone())),
                 }).collect::<Result<Vec<_>, _>>()?;
                 Ok(MrTreeNode::Leaf(Arc::new(MrTreeLeaf { k: leaf.k, keys })))
             }
             MrTreeNode::Branch(l, r) => {
                 Ok(MrTreeNode::Branch(Arc::new(l.translate_pk(t)?), Arc::new(r.translate_pk(t)?)))
             }
+        }
+    }
+
+    fn p521_at_derivation_index(&self, index: u32) -> Result<Self, ConversionError> {
+        match self {
+            MrTreeNode::Leaf(leaf) => {
+                let keys = leaf
+                    .keys
+                    .iter()
+                    .map(|key| match key {
+                        MrTreeKey::P521(key) => key.at_derivation_index(index).map(MrTreeKey::P521),
+                        other => Ok(other.clone()),
+                    })
+                    .collect::<Result<Vec<_>, _>>()?;
+                Ok(MrTreeNode::Leaf(Arc::new(MrTreeLeaf { k: leaf.k, keys })))
+            }
+            MrTreeNode::Branch(l, r) => Ok(MrTreeNode::Branch(
+                Arc::new(l.p521_at_derivation_index(index)?),
+                Arc::new(r.p521_at_derivation_index(index)?),
+            )),
+        }
+    }
+
+    fn has_p521_wildcard(&self) -> bool {
+        match self {
+            MrTreeNode::Leaf(leaf) => leaf
+                .keys
+                .iter()
+                .any(|key| matches!(key, MrTreeKey::P521(k) if k.has_wildcard())),
+            MrTreeNode::Branch(l, r) => l.has_p521_wildcard() || r.has_p521_wildcard(),
         }
     }
 }
@@ -1007,11 +1125,42 @@ impl<Pk: MiniscriptKey> Mr<Pk> {
                     .iter()
                     .map(|k| match k {
                         MrTreeKey::Ecc(pk) => Some(pk),
-                        MrTreeKey::Shrincs(..) => None,
+                        MrTreeKey::Shrincs(..) | MrTreeKey::P521(..) => None,
                     })
                     .collect()
             })
             .collect()
+    }
+
+    /// The P-521 descriptor keys of each leaf in depth-first order, `None` for other keys: the
+    /// counterpart of [`Mr::leaves`] for filling in PSBT key origins.
+    pub fn leaf_p521_keys(&self) -> Vec<Vec<Option<&P521DescriptorKey>>> {
+        let mut leaves = Vec::new();
+        self.tree.collect_leaves(0, &mut leaves);
+        leaves
+            .into_iter()
+            .map(|(_, leaf)| {
+                leaf.keys
+                    .iter()
+                    .map(|k| match k {
+                        MrTreeKey::P521(key) => Some(key),
+                        MrTreeKey::Ecc(..) | MrTreeKey::Shrincs(..) => None,
+                    })
+                    .collect()
+            })
+            .collect()
+    }
+
+    /// Whether a P-521 key of the descriptor ends in a wildcard.
+    pub fn has_p521_wildcard(&self) -> bool { self.tree.has_p521_wildcard() }
+
+    /// Replaces the wildcard of every P-521 key with `index`. ECC keys are left as they are:
+    /// [`Descriptor::at_derivation_index`](crate::Descriptor::at_derivation_index) calls this,
+    /// then derives the ECC keys at the same index.
+    pub fn p521_at_derivation_index(&self, index: u32) -> Result<Self, ConversionError> {
+        let tree = self.tree.p521_at_derivation_index(index)?;
+        let concrete = tree.try_concrete().map_err(|_| ConversionError::HardenedChild)?;
+        Ok(Mr { tree, concrete })
     }
 
     /// The concrete script tree. Panics on underived wildcard descriptors.
@@ -1860,5 +2009,130 @@ mod tests {
 
         let dup = format!("mr(multi_mr(2,{0},{0}))", SECP_1);
         assert!(Descriptor::<DescriptorPublicKey>::from_str(&dup).is_err());
+    }
+}
+
+#[cfg(test)]
+mod p521_tests {
+    use core::str::FromStr;
+
+    use bitcoin::bip32::{DerivationPath, Xpriv, Xpub};
+    use bitcoin::secp256k1::Secp256k1;
+
+    use super::super::p521::{hd_draft, P521Xpub, P521_HARDENED};
+    use super::*;
+    use crate::{Descriptor, DescriptorPublicKey};
+
+    fn shrincs(tag: u8) -> String { format!("{:02x}", tag).repeat(48) }
+
+    // The libp521 account node m/360'/1'/0' of a fixed test seed.
+    fn p521_account() -> hd_draft::hd::Node<hd_draft::SigningKey> {
+        let mut node = hd_draft::hd::Node::master(&[11u8; 64]).unwrap();
+        for i in [360, 1, 0] {
+            node = node.child(P521_HARDENED + i).unwrap();
+        }
+        node
+    }
+
+    fn p521_key(i: u32) -> P521Pk {
+        P521Pk::from_hd(p521_account().neuter().child(0).unwrap().child(i).unwrap().extended().key)
+    }
+
+    #[test]
+    fn p521_leaf_scripts() {
+        let pk = p521_key(0);
+        let s = format!("pk_mr(p521({}))", pk);
+        let leaf = MrLeaf::from_str(&s).unwrap();
+        assert_eq!(leaf.to_string(), s);
+        assert_eq!(leaf.keys()[0], MrKey::P521(pk));
+        assert_eq!(leaf.keys()[0].key_version(), P2MR_KEY_VERSION_P521);
+        let script = leaf.encode();
+        // <66-byte key> OP_CHECKSIG
+        assert_eq!(script.len(), 1 + 66 + 1);
+        assert_eq!(script.as_bytes()[0], 66);
+        assert_eq!(script.as_bytes()[67], OP_CHECKSIG.to_u8());
+        assert_eq!(script.len(), leaf.script_size());
+        assert_eq!(MrLeaf::parse_script(&script), Some(leaf.clone()));
+        assert_eq!(
+            leaf.max_satisfaction_size(0),
+            1 + P521_SIGNATURE_SIZE + 1,
+            "length prefix, signature, sighash type byte"
+        );
+
+        // A P-521 key under OP_CHECKSHRINCS is not a template leaf.
+        let bad = script::Builder::new()
+            .push_slice(pk.to_bytes())
+            .push_opcode(OP_CHECKSHRINCS)
+            .into_script();
+        assert_eq!(MrLeaf::parse_script(&bad), None);
+
+        // All three kinds in one multi_mr: P-521 shares OP_CHECKSIGADD with secp256k1.
+        let s = format!(
+            "multi_mr(2,p521({}),79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798,shrincs({}))",
+            pk,
+            shrincs(3)
+        );
+        let leaf = MrLeaf::from_str(&s).unwrap();
+        assert_eq!(leaf.to_string(), s);
+        let script = leaf.encode();
+        assert_eq!(script.len(), leaf.script_size());
+        assert_eq!(MrLeaf::parse_script(&script), Some(leaf));
+
+        // A 66-byte push that is not a point is neither a key nor a threshold.
+        let mut not_point = pk.to_bytes();
+        not_point[0] |= 0x02;
+        assert!(MrKey::from_bytes(&not_point).is_none());
+    }
+
+    #[test]
+    fn p521_wildcard_descriptor() {
+        let secp = Secp256k1::new();
+        let master = Xpriv::new_master(Network::Regtest, &[7u8; 32]).unwrap();
+        let fp = master.fingerprint(&secp);
+        let path = DerivationPath::from_str("m/86'/1'/0'").unwrap();
+        let xpub = Xpub::from_priv(&secp, &master.derive_priv(&secp, &path).unwrap());
+        let account = p521_account();
+        let p521_xpub = P521Xpub::from(&account.neuter());
+        let p521_fp = P521Pk::from_hd(hd_draft::hd::Node::master(&[11u8; 64]).unwrap().neuter().extended().key)
+            .fingerprint();
+        let p521_fp_hex: String = p521_fp.iter().map(|b| format!("{:02x}", b)).collect();
+        let sh = shrincs(0x42);
+
+        let s = format!(
+            "mr({{pk_mr([{}/86'/1'/0']{}/0/*),{{pk_mr(p521([{}/360'/1'/0']{}/0/*)),pk_mr(shrincs({}))}}}})",
+            fp, xpub, p521_fp_hex, p521_xpub, sh
+        );
+        let desc = Descriptor::<DescriptorPublicKey>::from_str(&s).unwrap();
+        assert!(desc.has_wildcard());
+        assert_eq!(format!("{:#}", desc), s);
+        assert_eq!(Descriptor::<DescriptorPublicKey>::from_str(&desc.to_string()).unwrap(), desc);
+        assert!(desc.max_weight_to_satisfy().is_ok());
+
+        for i in [0u32, 1, 9] {
+            let at = desc.at_derivation_index(i).unwrap();
+            let derived = desc.derived_descriptor(&secp, i).unwrap();
+            assert_eq!(at.script_pubkey(), derived.script_pubkey());
+            let Descriptor::Mr(mr) = &derived else { panic!("mr") };
+            let p521: Vec<P521Pk> = mr.iter_keys().filter_map(|k| k.p521().copied()).collect();
+            assert_eq!(p521, vec![p521_key(i)], "index {}", i);
+        }
+        // Different indices give different P-521 keys, so different branch hashes.
+        assert_ne!(
+            desc.at_derivation_index(0).unwrap().script_pubkey(),
+            desc.at_derivation_index(1).unwrap().script_pubkey()
+        );
+
+        // A descriptor whose only wildcard is the P-521 key is still ranged.
+        let only_p521 = format!(
+            "mr({{pk_mr(79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798),pk_mr(p521({}/0/*))}})",
+            p521_xpub
+        );
+        let only = Descriptor::<DescriptorPublicKey>::from_str(&only_p521).unwrap();
+        assert!(only.has_wildcard());
+        assert_ne!(
+            only.at_derivation_index(0).unwrap().script_pubkey(),
+            only.at_derivation_index(1).unwrap().script_pubkey()
+        );
+        assert!(only.at_derivation_index(P521_HARDENED).is_err());
     }
 }
