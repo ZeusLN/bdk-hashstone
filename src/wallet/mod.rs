@@ -441,21 +441,21 @@ impl Wallet {
         let chain = LocalChain::from_changeset(changeset.local_chain)
             .map_err(|_| LoadError::MissingGenesis)?;
 
-        if let Some(exp_network) = params.check_network {
-            if network != exp_network {
-                return Err(LoadError::Mismatch(LoadMismatch::Network {
-                    loaded: network,
-                    expected: exp_network,
-                }));
-            }
+        if let Some(exp_network) = params.check_network
+            && network != exp_network
+        {
+            return Err(LoadError::Mismatch(LoadMismatch::Network {
+                loaded: network,
+                expected: exp_network,
+            }));
         }
-        if let Some(exp_genesis_hash) = params.check_genesis_hash {
-            if chain.genesis_hash() != exp_genesis_hash {
-                return Err(LoadError::Mismatch(LoadMismatch::Genesis {
-                    loaded: chain.genesis_hash(),
-                    expected: exp_genesis_hash,
-                }));
-            }
+        if let Some(exp_genesis_hash) = params.check_genesis_hash
+            && chain.genesis_hash() != exp_genesis_hash
+        {
+            return Err(LoadError::Mismatch(LoadMismatch::Genesis {
+                loaded: chain.genesis_hash(),
+                expected: exp_genesis_hash,
+            }));
         }
 
         let descriptor = changeset
@@ -1259,12 +1259,12 @@ impl Wallet {
         let (fee_rate, mut fee_amount) = match params.fee_policy.unwrap_or_default() {
             //FIXME: see https://github.com/bitcoindevkit/bdk/issues/256
             FeePolicy::FeeAmount(fee) => {
-                if let Some(previous_fee) = params.bumping_fee {
-                    if fee < previous_fee.absolute {
-                        return Err(CreateTxError::FeeTooLow {
-                            required: previous_fee.absolute,
-                        });
-                    }
+                if let Some(previous_fee) = params.bumping_fee
+                    && fee < previous_fee.absolute
+                {
+                    return Err(CreateTxError::FeeTooLow {
+                        required: previous_fee.absolute,
+                    });
                 }
                 (FeeRate::ZERO, fee)
             }
@@ -1426,13 +1426,12 @@ impl Wallet {
         let psbt = self.complete_transaction(tx, coin_selection.selected, params)?;
 
         // Recording changes to the change keychain.
-        if let (Excess::Change { .. }, Some((keychain, index))) = (excess, drain_index) {
-            if let Some((_, index_changeset)) =
+        if let (Excess::Change { .. }, Some((keychain, index))) = (excess, drain_index)
+            && let Some((_, index_changeset)) =
                 self.tx_graph.index.reveal_to_target(keychain, index)
-            {
-                self.stage.merge(index_changeset.into());
-                self.mark_used(keychain, index);
-            }
+        {
+            self.stage.merge(index_changeset.into());
+            self.mark_used(keychain, index);
         }
 
         Ok(psbt)
@@ -1805,12 +1804,11 @@ impl Wallet {
             P2mrSpendEstimate::Ecc => Some(|key| key.secp256k1().is_some()),
             P2mrSpendEstimate::P521 => Some(|key| key.p521().is_some()),
         };
-        if let Some(can_sign) = can_sign {
-            if let Ok(miniscript::Descriptor::Mr(mr)) = descriptor.at_derivation_index(0) {
-                if let Some(weight) = mr.weight_to_satisfy_with_keys(0, can_sign) {
-                    return weight;
-                }
-            }
+        if let Some(can_sign) = can_sign
+            && let Ok(miniscript::Descriptor::Mr(mr)) = descriptor.at_derivation_index(0)
+            && let Some(weight) = mr.weight_to_satisfy_with_keys(0, can_sign)
+        {
+            return weight;
         }
         match shrincs_sig_size {
             Some(size) => descriptor.max_weight_to_satisfy_with_shrincs_sig_size(size),
@@ -2979,19 +2977,16 @@ impl Wallet {
         let (psbt, finalizer) = self.create_psbt_from_selector(&mut selector, &params, rng)?;
 
         // Reveal the auto-selected change address.
-        if let Some((keychain, index, spk)) = change_info {
-            if psbt
+        if let Some((keychain, index, spk)) = change_info
+            && psbt
                 .unsigned_tx
                 .output
                 .iter()
                 .any(|txo| txo.script_pubkey == spk)
-            {
-                if let Some((_, index_changeset)) =
-                    self.tx_graph.index.reveal_to_target(keychain, index)
-                {
-                    self.stage.merge(index_changeset.into());
-                }
-            }
+            && let Some((_, index_changeset)) =
+                self.tx_graph.index.reveal_to_target(keychain, index)
+        {
+            self.stage.merge(index_changeset.into());
         }
 
         Ok((psbt, finalizer))
@@ -3212,14 +3207,13 @@ impl Wallet {
         // remains in the selected set. A replacement must conflict with every transaction it
         // replaces — two transactions cannot spend the same UTXO.
         for &txid in txids_to_replace.iter() {
-            if let Some(tx) = self.tx_graph.graph().get_tx(txid) {
-                if !tx
+            if let Some(tx) = self.tx_graph.graph().get_tx(txid)
+                && !tx
                     .input
                     .iter()
                     .any(|txin| params.set.contains(&txin.previous_output))
-                {
-                    return Err(ReplaceByFeeError::NoInputsFromOriginal(txid));
-                }
+            {
+                return Err(ReplaceByFeeError::NoInputsFromOriginal(txid));
             }
         }
 
@@ -3345,19 +3339,16 @@ impl Wallet {
             .map_err(ReplaceByFeeError::CreatePsbt)?;
 
         // Reveal the auto-selected change address
-        if let Some((keychain, index, spk)) = change_info {
-            if psbt
+        if let Some((keychain, index, spk)) = change_info
+            && psbt
                 .unsigned_tx
                 .output
                 .iter()
                 .any(|txo| txo.script_pubkey == spk)
-            {
-                if let Some((_, index_changeset)) =
-                    self.tx_graph.index.reveal_to_target(keychain, index)
-                {
-                    self.stage.merge(index_changeset.into());
-                }
-            }
+            && let Some((_, index_changeset)) =
+                self.tx_graph.index.reveal_to_target(keychain, index)
+        {
+            self.stage.merge(index_changeset.into());
         }
 
         Ok((psbt, finalizer))
@@ -3387,10 +3378,10 @@ impl Wallet {
                         .ok_or(CreatePsbtError::Plan(*outpoint))?;
                     if let Some(&seq) = params.sequence_overrides.get(outpoint) {
                         input.set_sequence(seq).map_err(CreatePsbtError::Sequence)?;
-                    } else if let Some(seq) = params.fallback_sequence {
-                        if input.sequence().is_none() {
-                            input.set_sequence(seq).map_err(CreatePsbtError::Sequence)?;
-                        }
+                    } else if let Some(seq) = params.fallback_sequence
+                        && input.sequence().is_none()
+                    {
+                        input.set_sequence(seq).map_err(CreatePsbtError::Sequence)?;
                     }
                     Ok(input)
                 }

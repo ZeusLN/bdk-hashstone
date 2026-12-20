@@ -861,13 +861,12 @@ pub fn verify_p2mr_input(
     let leaf = MrLeaf::parse_script(script).ok_or(VerifyError::UnsupportedScript)?;
 
     let stack = &items[..items.len() - 2];
-    if leaf.keys().iter().all(|key| key.shrincs().is_none()) {
-        if let Some(item) = stack
+    if leaf.keys().iter().all(|key| key.shrincs().is_none())
+        && let Some(item) = stack
             .iter()
             .find(|item| item.len() > P2MR_ECC_MAX_STACK_ELEMENT_SIZE)
-        {
-            return Err(VerifyError::StackElementTooLarge(item.len()));
-        }
+    {
+        return Err(VerifyError::StackElementTooLarge(item.len()));
     }
     if stack.len() != leaf.keys().len() {
         return Err(VerifyError::WrongStackSize {

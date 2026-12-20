@@ -432,12 +432,12 @@ mod file {
             let lock = self.lock(key)?;
             let current = self.read(key)?;
             let next_state = KeyState::resumed(current, structure, next);
-            if current != Some(next_state) {
-                if let Err(e) = self.write(key, next_state) {
-                    // Whether the update reached the disk is unknown: keep the key locked.
-                    core::mem::forget(lock);
-                    return Err(e);
-                }
+            if current != Some(next_state)
+                && let Err(e) = self.write(key, next_state)
+            {
+                // Whether the update reached the disk is unknown: keep the key locked.
+                core::mem::forget(lock);
+                return Err(e);
             }
             Ok(next_state)
         }
