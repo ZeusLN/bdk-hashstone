@@ -1561,7 +1561,11 @@ impl Wallet {
                             .cloned()
                             .ok_or(BuildFeeBumpError::TransactionNotFound(outpoint.txid))?;
                         Ok(WeightedUtxo {
-                            satisfaction_weight: self.satisfaction_weight(keychain, None, false),
+                            satisfaction_weight: self.satisfaction_weight(
+                                keychain,
+                                None,
+                                crate::p2mr::P2mrSpendEstimate::MostExpensive,
+                            ),
                             utxo: Utxo::Local(LocalOutput {
                                 outpoint,
                                 txout,
@@ -1790,16 +1794,20 @@ impl Wallet {
         &self,
         keychain: KeychainKind,
         shrincs_sig_size: Option<usize>,
-        p2mr_ecc_spend: bool,
+        p2mr_spend: crate::p2mr::P2mrSpendEstimate,
     ) -> Weight {
+        use crate::p2mr::P2mrSpendEstimate;
         let descriptor = self.public_descriptor(keychain);
-        // A Pay-to-Merkle-Root output which is going to be spent through an ECC leaf: the weight
-        // of the cheapest leaf satisfiable with secp256k1 keys, if there is one.
-        if p2mr_ecc_spend {
+        // A Pay-to-Merkle-Root output which is going to be spent through an ECC (or P-521) leaf:
+        // the weight of the cheapest leaf satisfiable with secp256k1 (or P-521) keys, if any.
+        let can_sign: Option<fn(&crate::p2mr::MrKey) -> bool> = match p2mr_spend {
+            P2mrSpendEstimate::MostExpensive => None,
+            P2mrSpendEstimate::Ecc => Some(|key| key.secp256k1().is_some()),
+            P2mrSpendEstimate::P521 => Some(|key| key.p521().is_some()),
+        };
+        if let Some(can_sign) = can_sign {
             if let Ok(miniscript::Descriptor::Mr(mr)) = descriptor.at_derivation_index(0) {
-                if let Some(weight) =
-                    mr.weight_to_satisfy_with_keys(0, |key| key.secp256k1().is_some())
-                {
+                if let Some(weight) = mr.weight_to_satisfy_with_keys(0, can_sign) {
                     return weight;
                 }
             }
@@ -1913,7 +1921,7 @@ impl Wallet {
                     satisfaction_weight: self.satisfaction_weight(
                         utxo.keychain,
                         params.shrincs_sig_size,
-                        params.p2mr_ecc_spend,
+                        params.p2mr_spend,
                     ),
                     utxo: Utxo::Local(utxo),
                 })

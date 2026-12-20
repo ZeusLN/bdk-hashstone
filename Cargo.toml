@@ -1,14 +1,14 @@
 [package]
 name = "bdk_wallet"
 version = "4.0.0-alpha.0"
-repository = "https://github.com/SatoshiPortal/bdk-hashcover"
-description = "BDK's wallet with Pay-to-Merkle-Root (BIP 360) and SHRINCS post-quantum signatures, under hashcover's rules. Experimental."
+repository = "https://github.com/ZeusLN/bdk-hashstone"
+description = "BDK's wallet with Pay-to-Merkle-Root (BIP 360), SHRINCS post-quantum signatures and P-521 keys, under Hashstone's rules. Experimental."
 keywords = ["bitcoin", "wallet", "descriptor", "psbt"]
 readme = "README.md"
 license = "MIT OR Apache-2.0"
 authors = ["Bitcoin Dev Kit Developers"]
 edition = "2024"
-rust-version = "1.85.0"
+rust-version = "1.88.0"
 publish = false
 
 [package.metadata.docs.rs]
@@ -43,6 +43,12 @@ rusqlite = ["bdk_chain/rusqlite"]
 file_store = ["bdk_file_store"]
 bdk-tx = ["dep:bdk_tx"]
 test-utils = ["std"]
+# P-521 keys use libp521 draft 4 (132-byte signatures, what bip-p521-tapscript, libsecp521r1
+# and rbitcoin verify today) instead of draft 6 (131 bytes). See `p2mr`.
+p521-draft4 = ["miniscript/p521-draft4"]
+# Derive P-521 keys with libp521 draft 4 but sign with draft 6, to follow a network that moves
+# from draft 4 to draft 6 signatures at some height. See `p2mr`.
+p521-hd-draft4 = ["miniscript/p521-hd-draft4"]
 
 [dev-dependencies]
 anyhow = "1"
@@ -72,6 +78,7 @@ required-features = ["compiler"]
 [[example]]
 name = "electrum"
 
+
 [[example]]
 name = "signing_checks"
 test = true
@@ -99,6 +106,6 @@ members = [".", "crates/shrincs"]
 
 # BDK's wallet takes its descriptors from rust-miniscript, which has no descriptor for P2MR
 # outputs. This repository's `miniscript` branch is rust-miniscript 12.3.8 with an `mr()`
-# descriptor; it is pinned here by commit.
+# descriptor and P-521 keys; it is pinned here by commit.
 [patch.crates-io]
-miniscript = { git = "https://github.com/SatoshiPortal/bdk-hashcover", rev = "6db34cb14f8b40e9a9603f52b5036f554a472d39" }
+miniscript = { git = "https://github.com/ZeusLN/bdk-hashstone", rev = "44ef889c056756ba33de39ffda7307c3f4876b14" }

@@ -1,18 +1,23 @@
-//! Pay-to-Merkle-Root outputs with secp256k1 and SHRINCS keys.
+//! Pay-to-Merkle-Root outputs with secp256k1, SHRINCS and P-521 keys.
 //!
 //! This module lets a [`Wallet`](crate::Wallet) receive to and spend from Pay-to-Merkle-Root
 //! (P2MR, [BIP 360]) outputs under hashcover's rules:
 //!
-//! * the output is a witness program of version 2 (`OP_2 <32-byte root>`), with no internal key
-//!   and no key path;
+//! * the output is a witness program of version 2 (`OP_2 <32-byte root>`), with no internal key and
+//!   no key path;
 //! * every leaf uses standard tapscript leaf version `0xc0` and a control block `0xc1 || branch`
 //!   (`0 <= m <= 128`);
-//! * ECC keys are 32-byte x-only secp256k1 keys checked with `OP_CHECKSIG` / `OP_CHECKSIGADD`
-//!   and `key_version` `0x00`, using 64-byte (`SIGHASH_DEFAULT`) or 65-byte BIP 340 signatures;
+//! * ECC keys are 32-byte x-only secp256k1 keys checked with `OP_CHECKSIG` / `OP_CHECKSIGADD` and
+//!   `key_version` `0x00`, using 64-byte (`SIGHASH_DEFAULT`) or 65-byte BIP 340 signatures;
 //! * [SHRINCS] keys are 48-byte keys checked with `OP_CHECKSHRINCS` / `OP_CHECKSHRINCSADD`,
 //!   `key_version` `0x03`, and context `b"bitcoin/tapscript"`, with length from the indicator byte
 //!   (`5777` stateless, `548..=4619` stateful) plus 1 byte only for an explicit non-zero sighash
 //!   type.
+//! * P-521 keys (Hashstone, bip-p521-tapscript) are 66-byte packed66 keys checked with
+//!   `OP_CHECKSIG` / `OP_CHECKSIGADD` and `key_version` `0x04`, using [`P521_SIGNATURE_SIZE`]-byte
+//!   libp521 Schnorr signatures (131 bytes for draft 6, the default; 132 for draft 4 with the
+//!   `p521-draft4` feature) plus 1 byte only for an explicit non-zero sighash type. Each costs
+//!   [`VALIDATION_WEIGHT_P521`] of the validation weight budget.
 //!
 //! # Descriptors
 //!
@@ -22,6 +27,12 @@
 //! `mr({pk_mr(<account>/1/*),pk_mr(shrincs(<shrincs>))})`. Use them with
 //! [`Wallet::create`](crate::Wallet::create) so each receive and change address derives a fresh
 //! ECC key while reusing the same SHRINCS key across the wallet.
+//!
+//! [`wallet_descriptors_p521`] adds a fresh P-521 key per address, derived with libp521 HD from
+//! the account of [`p521_account_xpub`]:
+//! `mr({pk_mr(<ecc>/0/*),{pk_mr(p521(<p521>/0/*)),pk_mr(shrincs(<shrincs>))}})`. Sign its P-521
+//! leaf with [`sign_p521_xpriv`] (or [`sign_p521`]) after
+//! [`TxBuilder::p2mr_p521_spend`](crate::TxBuilder::p2mr_p521_spend).
 //!
 //! [`wallet_descriptor`] builds the single-address variant
 //! `mr({pk_mr(<ecc>),pk_mr(shrincs(<shrincs>))})` with no wildcard: use it with
@@ -42,7 +53,7 @@
 //! [BIP 360]: https://github.com/bitcoin/bips/blob/master/bip-0360.mediawiki
 //! [SHRINCS]: https://github.com/SHRINCS/shrincs-bip
 
-use alloc::string::String;
+use alloc::string::{String, ToString as _};
 use alloc::vec::Vec;
 use core::fmt;
 
@@ -54,11 +65,16 @@ use bitcoin::taproot::{TAPROOT_ANNEX_PREFIX, TapLeafHash};
 use bitcoin::{Psbt, Script, TapSighashType, Transaction, TxOut};
 pub use miniscript::descriptor::mr::{
     MR_MAX_DEPTH, MR_MAX_KEYS, OP_CHECKSHRINCS, OP_CHECKSHRINCSADD, OP_CHECKSHRINCSVERIFY,
-    P2MR_CONTROL_BYTE, P2MR_KEY_VERSION_ECC, P2MR_KEY_VERSION_SHRINCS, P2MR_LEAF_VERSION,
-    PSBT_P2MR_LEAF_SCRIPT_SUBTYPE, PSBT_P2MR_PREFIX, PSBT_P2MR_SIG_SUBTYPE,
+    P2MR_CONTROL_BYTE, P2MR_KEY_VERSION_ECC, P2MR_KEY_VERSION_P521, P2MR_KEY_VERSION_SHRINCS,
+    P2MR_LEAF_VERSION, P521_PUBLIC_KEY_SIZE, P521_SIGNATURE_SIZE, PSBT_P2MR_LEAF_SCRIPT_SUBTYPE,
+    PSBT_P2MR_P521_ORIGIN_SUBTYPE, PSBT_P2MR_PREFIX, PSBT_P2MR_SIG_SUBTYPE,
     SECP256K1_PUBLIC_KEY_SIZE, SECP256K1_SIGNATURE_SIZE, SHRINCS_MAX_SIGNATURE_SIZE,
-    SHRINCS_MIN_SIGNATURE_SIZE, SHRINCS_PUBLIC_KEY_SIZE, is_p2mr, psbt_leaf_script_key,
-    verify_p2mr_commitment,
+    SHRINCS_MIN_SIGNATURE_SIZE, SHRINCS_PUBLIC_KEY_SIZE, decode_p521_origin, encode_p521_origin,
+    is_p2mr, psbt_leaf_script_key, psbt_p521_origin_key, verify_p2mr_commitment,
+};
+pub use miniscript::descriptor::p521::{
+    P521_DRAFT, P521_HARDENED, P521_HD_DRAFT, P521DescriptorKey, P521KeyOrigin, P521Pk, P521Xpub,
+    draft as p521, hd_draft as p521_hd, p521_bitcoin::Error as P521Error,
 };
 pub use miniscript::descriptor::{Mr, MrKey, MrLeaf, MrLeafInfo, MrTree, ShrincsPk};
 
@@ -76,6 +92,37 @@ pub const SIGOPS_COST: i64 = 50;
 
 const VALIDATION_WEIGHT_SHRINCS_STATEFUL: i64 = 75;
 const VALIDATION_WEIGHT_SHRINCS_STATELESS: i64 = 750;
+
+/// The validation weight cost of one non-empty P-521 signature check.
+///
+/// bip-p521-tapscript sets it to the witness bytes each additional check adds: the signature,
+/// its length byte, the 67-byte key push and the opcode. That is `201` for draft 4's 132-byte
+/// signatures. No specification covers draft 6 yet: the same rule gives `200` for its 131-byte
+/// signatures, which is what this build uses with draft 6.
+///
+/// PROVISIONAL (bdk-hashstone): the draft 6 value (`200`) is this fork's guess, pending a
+/// specification. Only the draft 4 value (`201`) is checked against a node's vectors.
+pub const VALIDATION_WEIGHT_P521: i64 = P521_SIGNATURE_SIZE as i64 + 1 + 67 + 1;
+
+/// The BIP 32-style purpose of the libp521 account path of P-521 keys: `m/360'/coin'/account'`.
+///
+/// PROVISIONAL (bdk-hashstone): not standardized. `360` (the BIP 360 number) is this fork's
+/// placeholder; Hashstone wallets must agree on a purpose to restore each other's P-521 keys.
+pub const P521_PURPOSE: u32 = 360;
+
+/// Which leaf the wallet assumes a Pay-to-Merkle-Root input will be spent through when it
+/// estimates fees. See [`TxBuilder::p2mr_ecc_spend`](crate::TxBuilder::p2mr_ecc_spend) and
+/// [`TxBuilder::p2mr_p521_spend`](crate::TxBuilder::p2mr_p521_spend).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum P2mrSpendEstimate {
+    /// The most expensive leaf (the default).
+    #[default]
+    MostExpensive,
+    /// The cheapest leaf satisfiable with secp256k1 keys.
+    Ecc,
+    /// The cheapest leaf satisfiable with P-521 keys.
+    P521,
+}
 
 /// The maximum stack element size in a leaf without `OP_CHECKSHRINCS*`, as in BIP 342.
 pub const P2MR_ECC_MAX_STACK_ELEMENT_SIZE: usize = 520;
@@ -100,6 +147,78 @@ pub fn wallet_descriptor(ecc: &XOnlyPublicKey, shrincs: &ShrincsPublicKey) -> St
 pub fn wallet_descriptors(account: &str, shrincs: &ShrincsPublicKey) -> (String, String) {
     let make = |chain| format!("mr({{pk_mr({account}/{chain}/*),pk_mr(shrincs({shrincs}))}})");
     (make(0), make(1))
+}
+
+/// Receive and change P2MR descriptors with three spending paths: a fresh secp256k1 key and a
+/// fresh P-521 key per address, and a shared SHRINCS key:
+/// `mr({pk_mr(<ecc>/0/*),{pk_mr(p521(<p521>/0/*)),pk_mr(shrincs(<shrincs>))}})` and the same
+/// with `/1/*`.
+///
+/// `ecc_account` is a BIP 32 extended public key expression, `p521_account` a libp521 one (see
+/// [`p521_account_xpub`]). The ECC leaf is alone on one side of the tree, so an ECC spend reveals
+/// only the hash of the `{P-521, SHRINCS}` branch, which differs per address: ECC spends are not
+/// linked to each other by the shared SHRINCS key. P-521 and SHRINCS spends still are.
+pub fn wallet_descriptors_p521(
+    ecc_account: &str,
+    p521_account: &str,
+    shrincs: &ShrincsPublicKey,
+) -> (String, String) {
+    let make = |chain| {
+        format!(
+            "mr({{pk_mr({ecc_account}/{chain}/*),{{pk_mr(p521({p521_account}/{chain}/*)),pk_mr(shrincs({shrincs}))}}}})"
+        )
+    };
+    (make(0), make(1))
+}
+
+/// The libp521 root key of a seed (for example a 64-byte BIP 39 seed), under [`P521_HD_DRAFT`].
+/// Keep it secret.
+///
+/// The P-521 tree is derived from the seed, never from secp256k1 key material, so that a break of
+/// secp256k1 does not reveal P-521 keys.
+pub fn p521_master(seed: &[u8]) -> Result<p521_hd::hd::Node<p521_hd::SigningKey>, P521Error> {
+    p521_hd::hd::Node::master(seed)
+}
+
+fn coin_type(network: bitcoin::NetworkKind) -> u32 {
+    match network {
+        bitcoin::NetworkKind::Main => 0,
+        bitcoin::NetworkKind::Test => 1,
+    }
+}
+
+/// The libp521 account path `m/360'/coin'/account'` of [`P521_PURPOSE`].
+pub fn p521_account_path(network: bitcoin::NetworkKind, account: u32) -> [u32; 3] {
+    [
+        P521_HARDENED + P521_PURPOSE,
+        P521_HARDENED + coin_type(network),
+        P521_HARDENED + account,
+    ]
+}
+
+/// The extended public key expression of a libp521 account, with its origin:
+/// `[<fingerprint>/360'/<coin>'/<account>']<292 hex>`, for [`wallet_descriptors_p521`].
+pub fn p521_account_xpub(
+    master: &p521_hd::hd::Node<p521_hd::SigningKey>,
+    network: bitcoin::NetworkKind,
+    account: u32,
+) -> Result<String, P521Error> {
+    let path = p521_account_path(network, account);
+    let mut node = master.child(path[0])?;
+    for index in &path[1..] {
+        node = node.child(*index)?;
+    }
+    let fingerprint = P521Pk::from_hd(master.extended().key.public_key()).fingerprint();
+    let origin = P521DescriptorKey::XPub {
+        origin: Some(P521KeyOrigin {
+            fingerprint,
+            path: path.to_vec(),
+        }),
+        xpub: P521Xpub::from(&node.neuter()),
+        path: Vec::new(),
+        wildcard: false,
+    };
+    Ok(origin.to_string())
 }
 
 /// The error returned when the signature message of an input cannot be computed.
@@ -411,6 +530,107 @@ pub fn sign_shrincs<S: StateStore>(
     )
 }
 
+/// The error returned by [`sign_p521`] and [`sign_p521_xpriv`].
+#[derive(Debug, PartialEq, Eq)]
+pub enum P521SignError {
+    /// The signature message could not be computed.
+    Sighash(SighashError),
+    /// libp521 failed to sign.
+    P521(P521Error),
+}
+
+impl fmt::Display for P521SignError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Sighash(e) => write!(f, "{e}"),
+            Self::P521(e) => write!(f, "{e}"),
+        }
+    }
+}
+
+impl core::error::Error for P521SignError {}
+
+impl From<SighashError> for P521SignError {
+    fn from(e: SighashError) -> Self {
+        Self::Sighash(e)
+    }
+}
+
+fn p521_sign(
+    key: &p521::SigningKey,
+    message: &[u8; 32],
+    aux: &[u8; 32],
+) -> Result<(Vec<u8>, Option<SignatureKind>), P521SignError> {
+    let sig = key.sign(message, aux).map_err(P521SignError::P521)?;
+    Ok((sig.to_vec(), None))
+}
+
+/// Signs, with the P-521 `key`, every committed leaf of every unfinalized input of `psbt` that
+/// has its public key, as libp521 draft [`P521_DRAFT`] Schnorr signatures of the BIP 342 message
+/// with `key_version` [`P2MR_KEY_VERSION_P521`].
+///
+/// Skips keys that already have a valid signature for the input's sighash type. `aux` is the
+/// auxiliary randomness mixed into the nonce.
+pub fn sign_p521(
+    psbt: &mut Psbt,
+    key: &p521::SigningKey,
+    aux: &[u8; 32],
+) -> Result<Vec<P2mrSigned>, P521SignError> {
+    let target = MrKey::P521(P521Pk::from(key.public_key()));
+    sign_matching_keys(
+        psbt,
+        |_, k| (*k == target).then_some(()),
+        |_, message| p521_sign(key, message, aux),
+    )
+}
+
+/// Signs every committed leaf of every unfinalized input of `psbt` whose P-521 key has a libp521
+/// origin under `master` (see [`p521_master`]).
+///
+/// For each P-521 key in a committed leaf, reads its origin from the input's
+/// [`PSBT_P2MR_P521_ORIGIN_SUBTYPE`] field, which the wallet fills in from the descriptor. If the
+/// fingerprint is that of `master`, derives the child key at that path, checks that it is the
+/// leaf key, and signs as [`sign_p521`] does. Keys are derived under [`P521_HD_DRAFT`] and sign
+/// under [`P521_DRAFT`], which differ only with the `p521-hd-draft4` feature.
+pub fn sign_p521_xpriv(
+    psbt: &mut Psbt,
+    master: &p521_hd::hd::Node<p521_hd::SigningKey>,
+    aux: &[u8; 32],
+) -> Result<Vec<P2mrSigned>, P521SignError> {
+    let master_fp = P521Pk::from_hd(master.extended().key.public_key()).fingerprint();
+    sign_matching_keys(
+        psbt,
+        |input, key| {
+            let MrKey::P521(pk) = key else {
+                return None;
+            };
+            let value = input.proprietary.get(&psbt_p521_origin_key(pk))?;
+            let (fp, path) = decode_p521_origin(value)?;
+            if fp != master_fp {
+                return None;
+            }
+            let child = path.iter().try_fold(
+                None::<p521_hd::hd::Node<p521_hd::SigningKey>>,
+                |node, i| {
+                    match &node {
+                        None => master.child(*i),
+                        Some(node) => node.child(*i),
+                    }
+                    .ok()
+                    .map(Some)
+                },
+            )?;
+            let signing = match child {
+                Some(node) => node.extended().key.to_bytes(),
+                None => master.extended().key.to_bytes(),
+            };
+            let signing = p521::SigningKey::from_bytes(&signing).ok()?;
+            (P521Pk::from(signing.public_key()) == *pk).then_some(signing)
+        },
+        |signing, message| p521_sign(signing, message, aux),
+    )
+}
+
 /// Why a signature check failed: see [`check_signature`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SignatureFailure {
@@ -418,6 +638,7 @@ enum SignatureFailure {
     Encoding,
     Secp256k1,
     Shrincs,
+    P521,
 }
 
 pub(super) fn split_sig_and_sighash(
@@ -451,6 +672,7 @@ fn check_signature(
 
     let expected_len = match key {
         MrKey::Ecc(..) => SECP256K1_SIGNATURE_SIZE,
+        MrKey::P521(..) => P521_SIGNATURE_SIZE,
         MrKey::Shrincs(..) => {
             let &indicator = element.first().ok_or(Encoding)?;
             bdk_shrincs::signature_len_from_indicator(indicator)
@@ -460,6 +682,13 @@ fn check_signature(
     let message = sighash(sighash_type).ok_or(Encoding)?;
 
     match key {
+        MrKey::P521(pk) => {
+            if pk.verify(&message, signature) {
+                Ok(None)
+            } else {
+                Err(P521)
+            }
+        }
         MrKey::Ecc(pk) => {
             let sig =
                 secp256k1::schnorr::Signature::from_slice(signature).map_err(|_| Secp256k1)?;
@@ -514,6 +743,8 @@ pub enum VerifyError {
     InvalidSecp256k1Signature(usize),
     /// The SHRINCS signature for the key at this position of the leaf is not valid.
     InvalidShrincsSignature(usize),
+    /// The P-521 signature for the key at this position of the leaf is not valid.
+    InvalidP521Signature(usize),
     /// The number of signatures is not the threshold of the leaf.
     WrongSignatureCount {
         /// The threshold of the leaf.
@@ -556,6 +787,9 @@ impl fmt::Display for VerifyError {
             Self::InvalidShrincsSignature(i) => {
                 write!(f, "the SHRINCS signature for key {i} is not valid")
             }
+            Self::InvalidP521Signature(i) => {
+                write!(f, "the P-521 signature for key {i} is not valid")
+            }
             Self::WrongSignatureCount { expected, found } => {
                 write!(f, "expected {expected} signatures, found {found}")
             }
@@ -596,7 +830,8 @@ pub struct P2mrSpend {
 /// [`VerifyError::UnsupportedScript`]. Checks follow the node's order: commitment, script
 /// template, stack limits (elements over 520 bytes allowed only with `OP_CHECKSHRINCS*`),
 /// validation weight (`50 + witness_size` budget, costing `50` ECC, `75` SHRINCS stateful, `750`
-/// SHRINCS stateless), signature size/sighash, and signature verification.
+/// SHRINCS stateless, [`VALIDATION_WEIGHT_P521`] P-521), signature size/sighash, and signature
+/// verification.
 pub fn verify_p2mr_input(
     tx: &Transaction,
     input_index: usize,
@@ -655,6 +890,7 @@ pub fn verify_p2mr_input(
         }
         let cost = match key {
             MrKey::Ecc(..) => SIGOPS_COST,
+            MrKey::P521(..) => VALIDATION_WEIGHT_P521,
             MrKey::Shrincs(..) => {
                 if element[0] == bdk_shrincs::FXMSS_HEIGHT {
                     VALIDATION_WEIGHT_SHRINCS_STATELESS
@@ -686,6 +922,9 @@ pub fn verify_p2mr_input(
             }
             Err(SignatureFailure::Shrincs) => {
                 return Err(VerifyError::InvalidShrincsSignature(i));
+            }
+            Err(SignatureFailure::P521) => {
+                return Err(VerifyError::InvalidP521Signature(i));
             }
         }
         signed.push(true);

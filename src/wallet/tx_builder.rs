@@ -266,7 +266,7 @@ pub(crate) struct TxParams {
     pub(crate) current_height: Option<absolute::LockTime>,
     pub(crate) allow_dust: bool,
     pub(crate) shrincs_sig_size: Option<usize>,
-    pub(crate) p2mr_ecc_spend: bool,
+    pub(crate) p2mr_spend: crate::p2mr::P2mrSpendEstimate,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -418,7 +418,7 @@ impl<'a, Cs> TxBuilder<'a, Cs> {
                     satisfaction_weight: self.wallet.satisfaction_weight(
                         output.keychain,
                         self.params.shrincs_sig_size,
-                        self.params.p2mr_ecc_spend,
+                        self.params.p2mr_spend,
                     ),
                     utxo: Utxo::Local(output),
                 })
@@ -743,7 +743,7 @@ impl<'a, Cs> TxBuilder<'a, Cs> {
                 weighted.satisfaction_weight = self.wallet.satisfaction_weight(
                     output.keychain,
                     Some(size),
-                    self.params.p2mr_ecc_spend,
+                    self.params.p2mr_spend,
                 );
             }
         }
@@ -764,13 +764,23 @@ impl<'a, Cs> TxBuilder<'a, Cs> {
     /// This also applies to UTXOs already added with [`TxBuilder::add_utxo`] and to the original
     /// inputs of a transaction being fee-bumped.
     pub fn p2mr_ecc_spend(&mut self) -> &mut Self {
-        self.params.p2mr_ecc_spend = true;
+        self.set_p2mr_spend(crate::p2mr::P2mrSpendEstimate::Ecc)
+    }
+
+    /// Like [`TxBuilder::p2mr_ecc_spend`], for a spend through a leaf signed with P-521 keys
+    /// only (see the [`p2mr`](crate::p2mr) module): the cheapest such leaf is assumed.
+    pub fn p2mr_p521_spend(&mut self) -> &mut Self {
+        self.set_p2mr_spend(crate::p2mr::P2mrSpendEstimate::P521)
+    }
+
+    fn set_p2mr_spend(&mut self, spend: crate::p2mr::P2mrSpendEstimate) -> &mut Self {
+        self.params.p2mr_spend = spend;
         for weighted in &mut self.params.utxos {
             if let Utxo::Local(output) = &weighted.utxo {
                 weighted.satisfaction_weight = self.wallet.satisfaction_weight(
                     output.keychain,
                     self.params.shrincs_sig_size,
-                    true,
+                    spend,
                 );
             }
         }
