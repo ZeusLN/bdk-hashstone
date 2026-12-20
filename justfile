@@ -23,14 +23,12 @@ build:
 # Check formatting, compilation, linting
 _check:
    cargo +{{NIGHTLY}} fmt --all -- --check
-   RUSTFLAGS="" cargo check --all-targets --no-default-features --features miniscript/no-std,bdk_chain/hashbrown
    RUSTFLAGS="" cargo check --all-targets --features {{FEATURES}}
    RUSTFLAGS="-D warnings" cargo clippy --all-targets --features {{FEATURES}}
 
 # Check formatting, compilation, linting of the unstable API surface
 _check-unstable:
    cargo +{{NIGHTLY}} fmt --all -- --check
-   RUSTFLAGS="--cfg bdk_wallet_unstable" cargo check --all-targets --no-default-features --features miniscript/no-std,bdk_chain/hashbrown
    RUSTFLAGS="--cfg bdk_wallet_unstable" cargo check --all-targets --all-features
    RUSTFLAGS="--cfg bdk_wallet_unstable -D warnings" cargo clippy --all-targets --all-features
 

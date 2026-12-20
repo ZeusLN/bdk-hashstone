@@ -1,8 +1,9 @@
 on: [push, pull_request]
 
 # Main continuous integration workflow that runs build, test, and code quality checks.
-# Runs on every push and pull request, testing against both MSRV (1.85) and stable Rust.
-# Includes no_std and WASM compatibility checks, formatting validation, and clippy linting.
+# Runs on every push and pull request, testing against both MSRV (1.88) and stable Rust.
+# Includes formatting validation and clippy linting. No no_std or WASM checks: P-521 keys come
+# from libp521-rs, which needs std.
 
 name: CI
 
@@ -30,14 +31,15 @@ jobs:
       - name: Install Rust toolchain
         uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
         with:
-          toolchain: 1.85 # MSRV
+          toolchain: 1.88 # MSRV (libp521-rs and RustCrypto p521 0.14, for P-521)
           cache: true
           rustflags: "-D warnings"
       - name: Pin dependencies for MSRV
         run: ./ci/pin-msrv.sh
-      - name: Build (no default features)
+      - name: Test P-521 draft 6 and hybrid HD/signing modes
         run: |
-          cargo build --workspace --no-default-features --features miniscript/no-std,bdk_chain/hashbrown
+          cargo test --test p2mr_p521
+          cargo test --features p521-hd-draft4 --test p2mr_p521
       - name: Test all features
         env:
           RUSTFLAGS: "--cfg bdk_wallet_unstable"
@@ -65,58 +67,16 @@ jobs:
         with:
           cache: true
           rustflags: "-D warnings"
-      - name: Build (no default features)
+      - name: Test P-521 draft 6 and hybrid HD/signing modes
         run: |
-          cargo build --workspace --no-default-features --features miniscript/no-std,bdk_chain/hashbrown
+          cargo test --test p2mr_p521
+          cargo test --features p521-hd-draft4 --test p2mr_p521
       - name: Test all features
         env:
           RUSTFLAGS: "--cfg bdk_wallet_unstable"
           RUSTDOCFLAGS: "--cfg bdk_wallet_unstable"
         run: |
           cargo test --workspace --all-features
-
-  check-no-std:
-    name: Check no_std
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v7
-        with:
-          persist-credentials: false
-      # This action automatically reads and applies rust-toolchain.toml
-      - name: Install Rust toolchain
-        uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
-        with:
-          cache: true
-          rustflags: "-D warnings"
-      - name: Check no-std
-        # TODO "--target thumbv6m-none-eabi" should work but currently does not
-        run: cargo check --no-default-features --features miniscript/no-std,bdk_chain/hashbrown
-
-  check-wasm:
-    name: Check WASM
-    runs-on: ubuntu-latest
-    env:
-      # `secp256k1-sys` compiles a bit of C (wasm/wasm.c) for wasm32, so we need a C compiler
-      # that can target wasm32. GCC can't, but clang can — and the ubuntu runner image already
-      # ships clang (>= 16), so no extra packages are needed.
-      CC: clang
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v7
-        with:
-          persist-credentials: false
-      # This action automatically reads and applies rust-toolchain.toml
-      - name: Install Rust toolchain
-        uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
-        with:
-          cache: true
-          target: wasm32-unknown-unknown
-          rustflags: "-D warnings"
-      - name: Check WASM
-        run: |
-          rustup target add wasm32-unknown-unknown
-          cargo check --target wasm32-unknown-unknown --no-default-features --features miniscript/no-std,bdk_chain/hashbrown
 
   fmt:
     name: Rust fmt
