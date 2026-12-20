@@ -78,6 +78,9 @@ required-features = ["compiler"]
 [[example]]
 name = "electrum"
 
+[[example]]
+name = "shrincsnet"
+required-features = ["rusqlite"]
 
 [[example]]
 name = "signing_checks"
