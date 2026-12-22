@@ -163,14 +163,14 @@ pub fn wots_c_pubkey_gen(
     sk_seed: &Node,
     node_height: u8,
     node_index: u64,
-    tree_balanced: bool,
+    shape_tag: u8,
     tree_depth: u8,
 ) -> Node {
     let mut tips = [0u8; WOTS_C_CHAINS_SIZE];
     for i in 0..WOTS_C_CHAIN_COUNT {
         let sk = h.prf(
             sk_seed,
-            &Adrs::wots_c_prf(node_height, node_index, tree_balanced, tree_depth, i as u32),
+            &Adrs::wots_c_prf(node_height, node_index, shape_tag, tree_depth, i as u32),
         );
         let tip = chain_iter(
             h,
@@ -193,7 +193,7 @@ pub fn wots_c_sign(
     sk_seed: &Node,
     node_height: u8,
     node_index: u64,
-    tree_balanced: bool,
+    shape_tag: u8,
     tree_depth: u8,
     out: &mut Vec<u8>,
 ) -> Option<()> {
@@ -203,7 +203,7 @@ pub fn wots_c_sign(
     for (i, index) in indexes.iter().enumerate() {
         let sk = h.prf(
             sk_seed,
-            &Adrs::wots_c_prf(node_height, node_index, tree_balanced, tree_depth, i as u32),
+            &Adrs::wots_c_prf(node_height, node_index, shape_tag, tree_depth, i as u32),
         );
         let node = chain_iter(
             h,

@@ -74,8 +74,8 @@ impl Adrs {
     pub fn wots_c_hash(height: u8, index: u64, chain: u32, hash: u32) -> Self {
         Self::pack(height, index, SF_WOTS_C_HASH, 0, chain, hash)
     }
-    pub fn wots_c_prf(height: u8, index: u64, balanced: bool, depth: u8, chain: u32) -> Self {
-        let w1 = ((balanced as u32) << 24) + ((depth as u32) << 16);
+    pub fn wots_c_prf(height: u8, index: u64, shape_tag: u8, depth: u8, chain: u32) -> Self {
+        let w1 = ((shape_tag as u32) << 24) + ((depth as u32) << 16);
         Self::pack(height, index, SF_WOTS_C_PRF, w1, chain, 0)
     }
     pub fn wots_c_pk(height: u8, index: u64) -> Self {

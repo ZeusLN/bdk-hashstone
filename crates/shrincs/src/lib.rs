@@ -81,9 +81,14 @@ pub const MAX_CONTEXT_SIZE: usize = 255;
 /// compute for the stateful tree.
 pub const DEFAULT_MAX_LEAVES: u64 = 1 << 16;
 
+/// Number of unbalanced cooperative-close / RBF leaves on the right spine of a
+/// [`Shape::ClosingBalanced`] FXMSS tree (depths 2..=16, starting at 564 bytes for close #0).
+pub const CLOSING_BALANCED_CLOSE_LEAVES: u8 = 16;
+
 const FXMSS_INDEX_BITS: u8 = 64;
 const FXMSS_SHAPE_UNBALANCED: u8 = 0;
 const FXMSS_SHAPE_BALANCED: u8 = 1;
+const FXMSS_SHAPE_CLOSING_BALANCED: u8 = 0x10;
 
 const _: () = assert!(STATELESS_SIGNATURE_SIZE == 5777);
 const _: () = assert!(STATEFUL_SIGNATURE_SIZE_MIN == 548);
@@ -133,6 +138,11 @@ pub enum Shape {
     /// A balanced tree (BXMSS): signatures have a constant size. A tree of depth `d` holds `2**d`
     /// signatures.
     Balanced,
+    /// A hybrid Lightning channel tree: the left child of the root is a balanced tree of depth `d`
+    /// (`2**d` commitment leaves at depth `d + 1`), and the right child is an unbalanced chain of
+    /// [`CLOSING_BALANCED_CLOSE_LEAVES`] shallow cooperative-close leaves starting at depth 2
+    /// (`564 B` for close #0, `580 B` for RBF #1, `596 B` for RBF #2, etc.).
+    ClosingBalanced,
 }
 
 /// The structure of a key's stateful FXMSS tree: a [`Shape`] and a depth.
@@ -165,22 +175,41 @@ impl Structure {
         })
     }
 
+    /// A hybrid channel tree: balanced left subtree of depth `commit_depth` (`<= 63`) for
+    /// commitments plus an unbalanced right spine of [`CLOSING_BALANCED_CLOSE_LEAVES`] shallow
+    /// cooperative-close leaves (starting at depth 2, 564 bytes).
+    pub const fn closing_balanced(commit_depth: u8) -> Result<Self, Error> {
+        if commit_depth == 0 || commit_depth >= BXMSS_MAX_DEPTH {
+            return Err(Error::InvalidFxmssStructure);
+        }
+        Ok(Structure {
+            shape: Shape::ClosingBalanced,
+            depth: commit_depth,
+        })
+    }
+
     /// Parses the 2-byte encoding: a shape byte followed by a depth byte.
     pub const fn from_bytes(bytes: [u8; 2]) -> Result<Self, Error> {
         match bytes[0] {
             FXMSS_SHAPE_UNBALANCED => Ok(Self::unbalanced(bytes[1])),
             FXMSS_SHAPE_BALANCED => Self::balanced(bytes[1]),
+            FXMSS_SHAPE_CLOSING_BALANCED => Self::closing_balanced(bytes[1]),
             _ => Err(Error::InvalidFxmssStructure),
         }
     }
 
     /// The 2-byte encoding: a shape byte followed by a depth byte.
     pub const fn to_bytes(self) -> [u8; 2] {
-        let shape = match self.shape {
+        let shape = self.shape_tag();
+        [shape, self.depth]
+    }
+
+    const fn shape_tag(self) -> u8 {
+        match self.shape {
             Shape::Unbalanced => FXMSS_SHAPE_UNBALANCED,
             Shape::Balanced => FXMSS_SHAPE_BALANCED,
-        };
-        [shape, self.depth]
+            Shape::ClosingBalanced => FXMSS_SHAPE_CLOSING_BALANCED,
+        }
     }
 
     /// The tree shape.
@@ -193,8 +222,26 @@ impl Structure {
         self.depth
     }
 
-    fn is_balanced(self) -> bool {
-        self.shape == Shape::Balanced
+    /// The number of commitment leaves available (`2**commit_depth` for [`Shape::ClosingBalanced`],
+    /// or [`Self::capacity`] for other shapes).
+    pub const fn commit_capacity(self) -> Option<u64> {
+        match self.shape {
+            Shape::ClosingBalanced if self.depth >= FXMSS_INDEX_BITS - 1 => None,
+            Shape::ClosingBalanced => Some(1u64 << self.depth),
+            _ => self.capacity(),
+        }
+    }
+
+    /// Returns the `state_ctr` selecting cooperative-close attempt `close_attempt`
+    /// (`0..CLOSING_BALANCED_CLOSE_LEAVES`) on a [`Shape::ClosingBalanced`] tree.
+    pub const fn closing_counter(self, close_attempt: u8) -> Option<u64> {
+        if !matches!(self.shape, Shape::ClosingBalanced)
+            || close_attempt >= CLOSING_BALANCED_CLOSE_LEAVES
+            || self.depth >= FXMSS_INDEX_BITS - 1
+        {
+            return None;
+        }
+        Some((1u64 << self.depth) + close_attempt as u64)
     }
 
     /// The number of stateful signatures this tree supports: counters `0..capacity` select a
@@ -208,6 +255,10 @@ impl Structure {
             Shape::Unbalanced => Some(self.depth as u64 + 1),
             Shape::Balanced if self.depth >= FXMSS_INDEX_BITS => None,
             Shape::Balanced => Some(1u64 << self.depth),
+            Shape::ClosingBalanced if self.depth >= FXMSS_INDEX_BITS - 1 => None,
+            Shape::ClosingBalanced => {
+                Some((1u64 << self.depth) + CLOSING_BALANCED_CLOSE_LEAVES as u64)
+            }
         }
     }
 
@@ -218,6 +269,10 @@ impl Structure {
             Shape::Unbalanced => Some(self.depth as u64 + 1),
             Shape::Balanced if self.depth >= FXMSS_INDEX_BITS => None,
             Shape::Balanced => Some(1u64 << self.depth),
+            Shape::ClosingBalanced if self.depth >= FXMSS_INDEX_BITS - 1 => None,
+            Shape::ClosingBalanced => {
+                Some((1u64 << self.depth) + CLOSING_BALANCED_CLOSE_LEAVES as u64)
+            }
         }
     }
 
@@ -244,6 +299,28 @@ impl Structure {
                     Some((state_ctr, FXMSS_HEIGHT - self.depth))
                 } else {
                     None
+                }
+            }
+            Shape::ClosingBalanced => {
+                if self.depth >= FXMSS_INDEX_BITS - 1 {
+                    return None;
+                }
+                let commit_cap = 1u64 << self.depth;
+                if state_ctr < commit_cap {
+                    Some((state_ctr, FXMSS_HEIGHT - 1 - self.depth))
+                } else {
+                    let k = state_ctr - commit_cap;
+                    let c = CLOSING_BALANCED_CLOSE_LEAVES as u64;
+                    if k + 1 < c {
+                        Some(((1u64 << (k + 1)) + 1, FXMSS_HEIGHT - 2 - k as u8))
+                    } else if k + 1 == c {
+                        Some((
+                            1u64 << (CLOSING_BALANCED_CLOSE_LEAVES - 1),
+                            FXMSS_HEIGHT - CLOSING_BALANCED_CLOSE_LEAVES,
+                        ))
+                    } else {
+                        None
+                    }
                 }
             }
         }
@@ -523,7 +600,7 @@ pub fn keygen_with_limit(
         &sk_seed,
         0,
         FXMSS_HEIGHT,
-        structure.is_balanced(),
+        structure.shape_tag(),
         structure.depth,
     );
 
@@ -624,13 +701,163 @@ pub fn sign_with_limit(
         &sk_seed,
         leaf_index,
         leaf_height,
-        structure.is_balanced(),
+        structure.shape_tag(),
         structure.depth,
         &mut sig,
     )
     .ok_or(Error::WotsCGrindExhausted)?;
     debug_assert_eq!(sig.len(), signature_len_from_indicator(leaf_height));
     Ok(sig)
+}
+
+/// A [`SecretKey`] paired with a bounded-RAM cache of its upper FXMSS Merkle tree layers
+/// (`<= 512 KiB` even at depth 20) so stateful signing runs in sub-millisecond time instead of
+/// recomputing all `2**d` leaves per signature.
+#[derive(Clone, Debug)]
+pub struct CachedSigner {
+    sk: SecretKey,
+    tree: fxmss::CachedFxmssTree,
+}
+
+impl CachedSigner {
+    /// Generates a keypair and its cached FXMSS tree in a single (parallelized under `std`) pass.
+    pub fn keygen(
+        seed: &[u8; SEED_SIZE],
+        structure: Structure,
+        max_leaves: u64,
+    ) -> Result<Self, Error> {
+        if structure.depth == 0 {
+            return Err(Error::InvalidFxmssStructure);
+        }
+        check_tree_size(structure, max_leaves)?;
+        let sk_seed: Node = seed[0..16].try_into().expect("16 bytes");
+        let pk_seed: Node = seed[32..48].try_into().expect("16 bytes");
+        let h = Hasher::new(&pk_seed);
+
+        let sl_root = stateless::xmss_root(&h, &sk_seed, stateless::SPHX_LAYER_COUNT as u8 - 1, 0);
+        let tree =
+            fxmss::CachedFxmssTree::build(&h, &sk_seed, structure.shape_tag(), structure.depth);
+
+        let mut sk_bytes = [0u8; SECRET_KEY_SIZE];
+        sk_bytes[..48].copy_from_slice(seed);
+        sk_bytes[48..64].copy_from_slice(&sl_root);
+        sk_bytes[64..66].copy_from_slice(&structure.to_bytes());
+        sk_bytes[66..82].copy_from_slice(&tree.root);
+        let sk = SecretKey(sk_bytes);
+        Ok(Self { sk, tree })
+    }
+
+    /// Rebuilds the cached tree from an existing [`SecretKey`].
+    pub fn from_secret_key(sk: SecretKey, max_leaves: u64) -> Result<Self, Error> {
+        let structure = sk.structure();
+        if structure.depth == 0 {
+            return Err(Error::InvalidFxmssStructure);
+        }
+        check_tree_size(structure, max_leaves)?;
+        let sk_seed = sk.part(0);
+        let pk_seed = sk.part(32);
+        let h = Hasher::new(&pk_seed);
+        let tree =
+            fxmss::CachedFxmssTree::build(&h, &sk_seed, structure.shape_tag(), structure.depth);
+        if tree.root != sk.public_key().sf_root() {
+            return Err(Error::InvalidFxmssStructure);
+        }
+        Ok(Self { sk, tree })
+    }
+
+    /// Restores a [`CachedSigner`] from a [`SecretKey`] and serialized cache bytes produced by
+    /// [`Self::to_cache_bytes`], without re-hashing the tree.
+    pub fn from_secret_key_and_cache(sk: SecretKey, cache_bytes: &[u8]) -> Result<Self, Error> {
+        let structure = sk.structure();
+        let tree =
+            fxmss::CachedFxmssTree::from_bytes(cache_bytes).ok_or(Error::InvalidFxmssStructure)?;
+        if tree.shape_tag != structure.shape_tag()
+            || tree.tree_depth != structure.depth
+            || tree.root != sk.public_key().sf_root()
+        {
+            return Err(Error::InvalidFxmssStructure);
+        }
+        Ok(Self { sk, tree })
+    }
+
+    /// Serializes the upper-tree cache for fast persistence across restarts.
+    pub fn to_cache_bytes(&self) -> Vec<u8> {
+        self.tree.to_bytes()
+    }
+
+    /// Returns the underlying [`SecretKey`].
+    pub fn secret_key(&self) -> &SecretKey {
+        &self.sk
+    }
+
+    /// Returns the corresponding [`PublicKey`].
+    pub fn public_key(&self) -> PublicKey {
+        self.sk.public_key()
+    }
+
+    /// Returns the FXMSS [`Structure`].
+    pub fn structure(&self) -> Structure {
+        self.sk.structure()
+    }
+
+    /// Signs `message` under `ctx` using the cached authentication path when stateful, or falls
+    /// back to the stateless SLH-DSA path when `state_ctr` is `None` or out of range.
+    pub fn sign(
+        &self,
+        message: &[u8],
+        ctx: &[u8],
+        state_ctr: Option<u64>,
+        opt_rand: Option<&[u8; 16]>,
+    ) -> Result<Vec<u8>, Error> {
+        if ctx.len() > MAX_CONTEXT_SIZE {
+            return Err(Error::ContextTooLong);
+        }
+        let sk_seed = self.sk.part(0);
+        let sk_prf = self.sk.part(16);
+        let pk_seed = self.sk.part(32);
+        let sl_root = self.sk.part(48);
+        let sf_root = self.sk.part(66);
+        let structure = self.sk.structure();
+        if structure.depth == 0 {
+            return Err(Error::InvalidFxmssStructure);
+        }
+        let h = Hasher::new(&pk_seed);
+
+        let Some((leaf_index, leaf_height)) = state_ctr.and_then(|c| structure.leaf_position(c))
+        else {
+            let mut sig = Vec::with_capacity(STATELESS_SIGNATURE_SIZE);
+            sig.push(FXMSS_HEIGHT);
+            stateless::slh_dsa_sign(
+                &h,
+                &[&sf_root, message],
+                ctx,
+                &sk_seed,
+                &sk_prf,
+                &sl_root,
+                opt_rand,
+                &mut sig,
+            );
+            debug_assert_eq!(sig.len(), STATELESS_SIGNATURE_SIZE);
+            return Ok(sig);
+        };
+
+        let prefix = [0u8, ctx.len() as u8];
+        let bound: [&[u8]; 4] = [&prefix, ctx, &sl_root, message];
+        let r = hash::prf_msg_sf(&sk_prf, &pk_seed, leaf_height, leaf_index, &bound);
+        let digest = hash::h_msg_sf(&r, &pk_seed, &sf_root, leaf_height, leaf_index, &bound);
+
+        let leaf_depth = FXMSS_HEIGHT - leaf_height;
+        let index_size = leaf_index_size(leaf_depth);
+        let mut sig = Vec::with_capacity(signature_len_from_indicator(leaf_height));
+        sig.push(leaf_height);
+        sig.extend_from_slice(&r);
+        sig.extend_from_slice(&leaf_index.to_be_bytes()[8 - index_size..]);
+        self.tree
+            .sign_leaf(&h, &digest, &sk_seed, leaf_index, leaf_height, &mut sig)
+            .ok_or(Error::WotsCGrindExhausted)?;
+        debug_assert_eq!(sig.len(), signature_len_from_indicator(leaf_height));
+        Ok(sig)
+    }
 }
 
 /// Verifies that `signature` is a valid stateful or stateless SHRINCS signature on `message`
