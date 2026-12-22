@@ -111,8 +111,9 @@ pub const VALIDATION_WEIGHT_P521: i64 = P521_SIGNATURE_SIZE as i64 + 1 + 67 + 1;
 pub const P521_PURPOSE: u32 = 360;
 
 /// Which leaf the wallet assumes a Pay-to-Merkle-Root input will be spent through when it
-/// estimates fees. See [`TxBuilder::p2mr_ecc_spend`](crate::TxBuilder::p2mr_ecc_spend) and
-/// [`TxBuilder::p2mr_p521_spend`](crate::TxBuilder::p2mr_p521_spend).
+/// estimates fees. See [`TxBuilder::p2mr_ecc_spend`](crate::TxBuilder::p2mr_ecc_spend),
+/// [`TxBuilder::p2mr_p521_spend`](crate::TxBuilder::p2mr_p521_spend), and
+/// [`TxBuilder::p2mr_ecc_and_p521_spend`](crate::TxBuilder::p2mr_ecc_and_p521_spend).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum P2mrSpendEstimate {
     /// The most expensive leaf (the default).
@@ -122,6 +123,41 @@ pub enum P2mrSpendEstimate {
     Ecc,
     /// The cheapest leaf satisfiable with P-521 keys.
     P521,
+    /// The cheapest leaf requiring both secp256k1 and P-521 keys (and no SHRINCS keys), used for
+    /// Double protection normal spends and Single protection middle-fallback spends.
+    EccAndP521,
+}
+
+fn compact_size_len(n: usize) -> usize {
+    match n {
+        0..=0xfc => 1,
+        0xfd..=0xffff => 3,
+        0x1_0000..=0xffff_ffff => 5,
+        _ => 9,
+    }
+}
+
+/// Returns true if `leaf` requires both a secp256k1 key and a P-521 key, and no SHRINCS keys.
+pub fn is_ecc_and_p521_leaf(leaf: &MrLeaf) -> bool {
+    leaf.keys().iter().any(|k| k.secp256k1().is_some())
+        && leaf.keys().iter().any(|k| k.p521().is_some())
+        && leaf.keys().iter().all(|k| k.shrincs().is_none())
+}
+
+/// Upper bound on the witness weight (in weight units) of spending through `info`, matching
+/// `miniscript`'s `Mr::weight_to_satisfy_with_keys`.
+pub fn leaf_witness_weight(info: &MrLeafInfo<'_>, shrincs_sig_size: usize) -> bitcoin::Weight {
+    let elems = info.leaf.max_satisfaction_witness_elements();
+    let sat_len = info.leaf.max_satisfaction_size(shrincs_sig_size);
+    let script_len = info.script.len();
+    let cb_len = info.control_block.len();
+    let wu = (compact_size_len(elems + 2) - compact_size_len(0))
+        + sat_len
+        + compact_size_len(script_len)
+        + script_len
+        + compact_size_len(cb_len)
+        + cb_len;
+    bitcoin::Weight::from_wu(wu as u64)
 }
 
 /// The maximum stack element size in a leaf without `OP_CHECKSHRINCS*`, as in BIP 342.
@@ -166,6 +202,28 @@ pub fn wallet_descriptors_p521(
     let make = |chain| {
         format!(
             "mr({{pk_mr({ecc_account}/{chain}/*),{{pk_mr(p521({p521_account}/{chain}/*)),pk_mr(shrincs({shrincs}))}}}})"
+        )
+    };
+    (make(0), make(1))
+}
+
+/// Receive and change P2MR descriptors for Single protection with a middle secp256k1 + P-521
+/// fallback before SHRINCS:
+/// `mr({pk_mr(<ecc>/0/*),{multi_mr(2,<ecc>/0/*,p521(<p521>/0/*)),pk_mr(shrincs(<shrincs>))}})`
+/// and the same with `/1/*`.
+///
+/// Normal spends use the depth-1 `pk_mr(<ecc>)` leaf without revealing the shared SHRINCS key.
+/// If secp256k1 alone is weakened, coins can be rescued through the depth-2
+/// `multi_mr(2, <ecc>, p521(<p521>))` leaf (via [`sign_ecc_and_p521_xpriv`]) before falling back
+/// to `pk_mr(shrincs(<shrincs>))`.
+pub fn wallet_descriptors_single_protection(
+    ecc_account: &str,
+    p521_account: &str,
+    shrincs: &ShrincsPublicKey,
+) -> (String, String) {
+    let make = |chain| {
+        format!(
+            "mr({{pk_mr({ecc_account}/{chain}/*),{{multi_mr(2,{ecc_account}/{chain}/*,p521({p521_account}/{chain}/*)),pk_mr(shrincs({shrincs}))}}}})"
         )
     };
     (make(0), make(1))
@@ -382,6 +440,18 @@ pub struct P2mrSigned {
 
 fn sign_matching_keys<K, E>(
     psbt: &mut Psbt,
+    match_key: impl FnMut(&bitcoin::psbt::Input, &MrKey) -> Option<K>,
+    make_sig: impl FnMut(&mut K, &[u8; 32]) -> Result<(Vec<u8>, Option<SignatureKind>), E>,
+) -> Result<Vec<P2mrSigned>, E>
+where
+    E: From<SighashError>,
+{
+    sign_matching_keys_where(psbt, |_| true, match_key, make_sig)
+}
+
+fn sign_matching_keys_where<K, E>(
+    psbt: &mut Psbt,
+    mut match_leaf: impl FnMut(&MrLeaf) -> bool,
     mut match_key: impl FnMut(&bitcoin::psbt::Input, &MrKey) -> Option<K>,
     mut make_sig: impl FnMut(&mut K, &[u8; 32]) -> Result<(Vec<u8>, Option<SignatureKind>), E>,
 ) -> Result<Vec<P2mrSigned>, E>
@@ -398,6 +468,9 @@ where
         let sighash_type = psbt_sighash_type(psbt, input_index)?;
         for InputLeaf { leaf, leaf_hash } in input_leaves(psbt, input_index, &prevouts[input_index])
         {
+            if !match_leaf(&leaf) {
+                continue;
+            }
             for key in leaf.keys() {
                 let Some(mut key_data) = match_key(&psbt.inputs[input_index], key) else {
                     continue;
@@ -629,6 +702,83 @@ pub fn sign_p521_xpriv(
         },
         |signing, message| p521_sign(signing, message, aux),
     )
+}
+
+/// Signs every committed leaf of every unfinalized input of `psbt` that requires both a
+/// secp256k1 key and a P-521 key (and no SHRINCS key), using `ecc_master` and `p521_master`.
+///
+/// Standalone `pk_mr(<ecc>)` leaves are intentionally skipped so that finalization on a
+/// [`wallet_descriptors_single_protection`] input selects the middle `multi_mr(2, <ecc>, p521)`
+/// fallback leaf instead of the smaller single-ECC leaf.
+pub fn sign_ecc_and_p521_xpriv(
+    psbt: &mut Psbt,
+    ecc_master: &Xpriv,
+    p521_master: &p521_hd::hd::Node<p521_hd::SigningKey>,
+    ecc_aux: &[u8; 32],
+    p521_aux: &[u8; 32],
+) -> Result<Vec<P2mrSigned>, P521SignError> {
+    let secp = Secp256k1::new();
+    let ecc_fp = ecc_master.fingerprint(&secp);
+    let mut signed = sign_matching_keys_where(
+        psbt,
+        is_ecc_and_p521_leaf,
+        |input, key| {
+            let MrKey::Ecc(ecc_pk) = key else {
+                return None;
+            };
+            let (_, (fp, path)) = input.tap_key_origins.get(ecc_pk)?;
+            if *fp != ecc_fp {
+                return None;
+            }
+            let child = ecc_master.derive_priv(&secp, path).ok()?;
+            let keypair = Keypair::from_secret_key(&secp, &child.private_key);
+            (keypair.x_only_public_key().0 == *ecc_pk).then_some(keypair)
+        },
+        |keypair, message| {
+            let sig = secp.sign_schnorr_with_aux_rand(
+                &secp256k1::Message::from_digest(*message),
+                keypair,
+                ecc_aux,
+            );
+            Ok::<_, SighashError>((sig.as_ref().to_vec(), None))
+        },
+    )?;
+
+    let p521_fp = P521Pk::from_hd(p521_master.extended().key.public_key()).fingerprint();
+    let p521_signed = sign_matching_keys_where(
+        psbt,
+        is_ecc_and_p521_leaf,
+        |input, key| {
+            let MrKey::P521(pk) = key else {
+                return None;
+            };
+            let value = input.proprietary.get(&psbt_p521_origin_key(pk))?;
+            let (fp, path) = decode_p521_origin(value)?;
+            if fp != p521_fp {
+                return None;
+            }
+            let child = path.iter().try_fold(
+                None::<p521_hd::hd::Node<p521_hd::SigningKey>>,
+                |node, i| {
+                    match &node {
+                        None => p521_master.child(*i),
+                        Some(node) => node.child(*i),
+                    }
+                    .ok()
+                    .map(Some)
+                },
+            )?;
+            let signing = match child {
+                Some(node) => node.extended().key.to_bytes(),
+                None => p521_master.extended().key.to_bytes(),
+            };
+            let signing = p521::SigningKey::from_bytes(&signing).ok()?;
+            (P521Pk::from(signing.public_key()) == *pk).then_some(signing)
+        },
+        |signing, message| p521_sign(signing, message, p521_aux),
+    )?;
+    signed.extend(p521_signed);
+    Ok(signed)
 }
 
 /// Why a signature check failed: see [`check_signature`].

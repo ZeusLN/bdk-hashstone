@@ -1803,6 +1803,19 @@ impl Wallet {
             P2mrSpendEstimate::MostExpensive => None,
             P2mrSpendEstimate::Ecc => Some(|key| key.secp256k1().is_some()),
             P2mrSpendEstimate::P521 => Some(|key| key.p521().is_some()),
+            P2mrSpendEstimate::EccAndP521 => {
+                if let Ok(miniscript::Descriptor::Mr(mr)) = descriptor.at_derivation_index(0)
+                    && let Some(weight) = mr
+                        .leaves()
+                        .iter()
+                        .filter(|info| crate::p2mr::is_ecc_and_p521_leaf(info.leaf))
+                        .map(|info| crate::p2mr::leaf_witness_weight(info, 0))
+                        .min()
+                {
+                    return weight;
+                }
+                None
+            }
         };
         if let Some(can_sign) = can_sign
             && let Ok(miniscript::Descriptor::Mr(mr)) = descriptor.at_derivation_index(0)

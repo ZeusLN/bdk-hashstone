@@ -352,6 +352,113 @@ mod draft6_vectors {
     }
 }
 
+#[test]
+fn single_protection_three_leaf_spends_all_three_paths() {
+    use bdk_wallet::shrincs::{MemoryStateStore, ShrincsSigner, StateStore as _};
+
+    let keys = keys();
+    let secp = Secp256k1::new();
+    let path = DerivationPath::from_str("m/360'/1'/6'").unwrap();
+    let xpub = Xpub::from_priv(&secp, &keys.ecc_master.derive_priv(&secp, &path).unwrap());
+    let ecc_account = format!(
+        "[{}/360'/1'/6']{}",
+        keys.ecc_master.fingerprint(&secp),
+        xpub
+    );
+    let p521_account = p2mr::p521_account_xpub(&keys.p521_master, NetworkKind::Test, 2).unwrap();
+    let (desc, change) = p2mr::wallet_descriptors_single_protection(
+        &ecc_account,
+        &p521_account,
+        &keys.shrincs.public_key(),
+    );
+
+    let (mut wallet, _) = get_funded_wallet(&desc, &change);
+
+    // Control blocks for depth-1 ECC spends must differ across addresses so everyday spends
+    // cannot be linked via the shared SHRINCS key.
+    let ecc_cb = |index| {
+        let Descriptor::Mr(mr) = wallet
+            .public_descriptor(KeychainKind::External)
+            .at_derivation_index(index)
+            .unwrap()
+        else {
+            panic!("expected mr() descriptor");
+        };
+        let ecc_leaf = mr
+            .leaves()
+            .into_iter()
+            .find(|info| info.leaf.keys().len() == 1 && info.leaf.keys()[0].secp256k1().is_some())
+            .unwrap();
+        assert_eq!(ecc_leaf.depth, 1);
+        ecc_leaf.control_block
+    };
+    assert_ne!(ecc_cb(0), ecc_cb(1));
+
+    let recipient = ScriptBuf::from_hex("0014c692ecf13534982a9a2834565cbd37add8027140").unwrap();
+    let fee_rate = FeeRate::from_sat_per_vb(5).unwrap();
+
+    // 1) Normal everyday spend: depth-1 secp256k1-only leaf.
+    {
+        let mut builder = wallet.build_tx();
+        builder
+            .add_recipient(recipient.clone(), Amount::from_sat(10_000))
+            .fee_rate(fee_rate)
+            .p2mr_ecc_spend();
+        let mut psbt = builder.finish().unwrap();
+        p2mr::sign_ecc_xpriv(&mut psbt, &keys.ecc_master, &[0x11; 32]).unwrap();
+        assert!(wallet.finalize_psbt(&mut psbt).unwrap());
+        let spend = p2mr::verify_finalized_psbt_input(&psbt, 0).unwrap();
+        assert_eq!(spend.leaf.keys().len(), 1);
+        assert!(spend.leaf.keys()[0].secp256k1().is_some());
+        assert_fee_within_one_vbyte(&psbt, fee_rate);
+    }
+
+    // 2) Middle rescue spend (gmaxwell's fallback): depth-2 secp256k1 + P-521 leaf.
+    {
+        let mut builder = wallet.build_tx();
+        builder
+            .add_recipient(recipient.clone(), Amount::from_sat(10_000))
+            .fee_rate(fee_rate)
+            .p2mr_ecc_and_p521_spend();
+        let mut psbt = builder.finish().unwrap();
+        let signed = p2mr::sign_ecc_and_p521_xpriv(
+            &mut psbt,
+            &keys.ecc_master,
+            &keys.p521_master,
+            &[0x22; 32],
+            &[0x33; 32],
+        )
+        .unwrap();
+        assert_eq!(signed.len(), 2);
+        assert!(wallet.finalize_psbt(&mut psbt).unwrap());
+        let spend = p2mr::verify_finalized_psbt_input(&psbt, 0).unwrap();
+        assert!(p2mr::is_ecc_and_p521_leaf(&spend.leaf));
+        assert_eq!(spend.leaf.keys().len(), 2);
+        assert_eq!(spend.signed, vec![true, true]);
+        assert_fee_within_one_vbyte(&psbt, fee_rate);
+    }
+
+    // 3) Quantum emergency spend: depth-2 SHRINCS leaf.
+    {
+        let mut store = MemoryStateStore::new();
+        store.register(&keys.shrincs.public_key()).unwrap();
+        let mut shrincs_signer = ShrincsSigner::new(keys.shrincs.clone(), store);
+        let sig_size = shrincs_signer.max_next_signature_size(1).unwrap();
+        let mut builder = wallet.build_tx();
+        builder
+            .add_recipient(recipient, Amount::from_sat(10_000))
+            .fee_rate(fee_rate)
+            .shrincs_signature_size(sig_size);
+        let mut psbt = builder.finish().unwrap();
+        p2mr::sign_shrincs(&mut psbt, &mut shrincs_signer).unwrap();
+        assert!(wallet.finalize_psbt(&mut psbt).unwrap());
+        let spend = p2mr::verify_finalized_psbt_input(&psbt, 0).unwrap();
+        assert_eq!(spend.leaf.keys().len(), 1);
+        assert!(spend.leaf.keys()[0].shrincs().is_some());
+        assert_eq!(spend.shrincs_signatures.len(), 1);
+    }
+}
+
 #[cfg(feature = "p521-draft4")]
 mod draft4_vectors {
     use bdk_wallet::bitcoin::consensus::deserialize;

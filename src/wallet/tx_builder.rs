@@ -773,6 +773,13 @@ impl<'a, Cs> TxBuilder<'a, Cs> {
         self.set_p2mr_spend(crate::p2mr::P2mrSpendEstimate::P521)
     }
 
+    /// Like [`TxBuilder::p2mr_ecc_spend`], for a spend through a leaf requiring both secp256k1
+    /// and P-521 keys (and no SHRINCS keys), such as Double protection normal spends or Single
+    /// protection middle-fallback spends.
+    pub fn p2mr_ecc_and_p521_spend(&mut self) -> &mut Self {
+        self.set_p2mr_spend(crate::p2mr::P2mrSpendEstimate::EccAndP521)
+    }
+
     fn set_p2mr_spend(&mut self, spend: crate::p2mr::P2mrSpendEstimate) -> &mut Self {
         self.params.p2mr_spend = spend;
         for weighted in &mut self.params.utxos {
