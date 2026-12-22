@@ -93,6 +93,27 @@ pub fn counter_of(structure: Structure, kind: SignatureKind) -> Option<u64> {
                 None
             }
         }
+        Shape::ClosingBalanced => {
+            if depth >= bdk_shrincs::BXMSS_MAX_DEPTH {
+                return None;
+            }
+            let commit_cap = 1u64 << depth;
+            let commit_height = bdk_shrincs::FXMSS_HEIGHT - 1 - depth;
+            if leaf_height == commit_height && leaf_index < commit_cap {
+                return Some(leaf_index);
+            }
+            let c = bdk_shrincs::CLOSING_BALANCED_CLOSE_LEAVES;
+            let last_height = bdk_shrincs::FXMSS_HEIGHT - c;
+            if leaf_height == last_height && leaf_index == (1u64 << (c - 1)) {
+                return Some(commit_cap + (c - 1) as u64);
+            }
+            let k = (bdk_shrincs::FXMSS_HEIGHT - 2).checked_sub(leaf_height)?;
+            if k + 1 < c && leaf_index == (1u64 << (k + 1)) + 1 {
+                Some(commit_cap + k as u64)
+            } else {
+                None
+            }
+        }
     }
 }
 
@@ -110,7 +131,10 @@ mod test {
         let b = [0, 1, 10]
             .into_iter()
             .map(|d| Structure::balanced(d).unwrap());
-        for s in u.chain(b) {
+        let cb = [1, 4, 8]
+            .into_iter()
+            .map(|d| Structure::closing_balanced(d).unwrap());
+        for s in u.chain(b).chain(cb) {
             assert_eq!(counter_of(s, SignatureKind::Stateless), None);
             for c in 0..s.capacity().unwrap() {
                 assert_eq!(counter_of(s, kind(s.leaf_position(c).unwrap())), Some(c));
