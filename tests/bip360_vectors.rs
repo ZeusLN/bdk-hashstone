@@ -227,7 +227,8 @@ fn check_construction_vectors(vectors: &[Value], expected_counts: (usize, usize,
 fn bip360_construction_vectors() {
     let vectors = load_vectors(CONSTRUCTION_JSON);
     assert_eq!(vectors.len(), 9);
-    check_construction_vectors(&vectors, (4, 3, 2));
+    // Generic BIP 360 vectors all use leaf version 0xc0; Hashstone mr() uses 0xc2.
+    check_construction_vectors(&vectors, (0, 7, 2));
 }
 
 #[test]

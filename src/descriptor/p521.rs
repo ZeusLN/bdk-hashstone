@@ -48,34 +48,20 @@ use core::fmt;
 use core::str::FromStr;
 
 pub use p521_bitcoin;
-#[cfg(feature = "p521-draft4")]
+/// The standardized `bip-p521-schnorr` (`libp521/v4`, 132-byte signature) profile.
 pub use p521_bitcoin::v4 as draft;
-/// The libp521 draft of HD derivation: [`draft`], or draft 4 with the `p521-hd-draft4` feature.
-#[cfg(any(feature = "p521-draft4", feature = "p521-hd-draft4"))]
+/// The standardized `libp521/v4` HD derivation profile.
 pub use p521_bitcoin::v4 as hd_draft;
-#[cfg(not(feature = "p521-draft4"))]
-pub use p521_bitcoin::v6 as draft;
-/// The libp521 draft of HD derivation: [`draft`], or draft 4 with the `p521-hd-draft4` feature.
-#[cfg(not(any(feature = "p521-draft4", feature = "p521-hd-draft4")))]
-pub use p521_bitcoin::v6 as hd_draft;
 
 use crate::prelude::*;
 use crate::Error;
 
-/// The libp521 draft this build signs, verifies and derives keys with.
-pub const P521_DRAFT: u8 = if cfg!(feature = "p521-draft4") { 4 } else { 6 };
+/// The libp521 profile this build signs, verifies and derives keys with (`libp521/v4` per
+/// `bip-p521-schnorr`, 132-byte signatures).
+pub const P521_DRAFT: u8 = 4;
 
-/// The libp521 draft this build derives HD keys with, and whose extended keys it reads: draft 4
-/// with the `p521-draft4` or `p521-hd-draft4` feature, else draft 6.
-///
-/// It differs from [`P521_DRAFT`] only with `p521-hd-draft4` alone: draft 4 keys signed with
-/// draft 6 signatures. That is how a wallet follows a network that switches from draft 4 to
-/// draft 6 signatures at some height: the keys, and so the outputs, stay the same.
-pub const P521_HD_DRAFT: u8 = if cfg!(any(feature = "p521-draft4", feature = "p521-hd-draft4")) {
-    4
-} else {
-    6
-};
+/// The libp521 profile used for HD derivation (`libp521/v4`).
+pub const P521_HD_DRAFT: u8 = 4;
 
 /// The `key_version` of a P-521 signature message (bip-p521-tapscript).
 pub const P2MR_KEY_VERSION_P521: u8 = 0x04;

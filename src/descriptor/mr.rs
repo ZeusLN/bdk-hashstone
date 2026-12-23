@@ -56,7 +56,7 @@ use core::str::FromStr;
 
 use bitcoin::hashes::Hash as _;
 use bitcoin::opcodes::all::{OP_CHECKSIG, OP_CHECKSIGADD, OP_NUMEQUAL};
-use bitcoin::opcodes::{self, Opcode};
+use bitcoin::opcodes::Opcode;
 use bitcoin::script::{self, Instruction, PushBytesBuf};
 use bitcoin::secp256k1::{self, XOnlyPublicKey};
 use bitcoin::taproot::{LeafVersion, TapLeafHash, TapNodeHash};
@@ -78,16 +78,10 @@ use crate::{
     TranslateErr, TranslatePk, Translator,
 };
 
-/// The consensus value of the tapscript leaf version used by P2MR (`0xc0`).
-pub const P2MR_LEAF_VERSION: u8 = 0xc0;
-/// The first byte of every P2MR control block (`0xc0 | 1`).
+/// The consensus value of the Hashstone tapscript leaf version (`0xc2`, bip-tapscript-c2).
+pub const P2MR_LEAF_VERSION: u8 = 0xc2;
+/// The first byte of every Hashstone `0xc2` P2MR control block (`0xc2 | 1 = 0xc3`).
 pub const P2MR_CONTROL_BYTE: u8 = P2MR_LEAF_VERSION | 1;
-/// The tapscript opcode `OP_CHECKSHRINCS` (`0xd2`, redefining `OP_SUCCESS210`).
-pub const OP_CHECKSHRINCS: Opcode = opcodes::all::OP_RETURN_210;
-/// The tapscript opcode `OP_CHECKSHRINCSVERIFY` (`0xd3`, redefining `OP_SUCCESS211`).
-pub const OP_CHECKSHRINCSVERIFY: Opcode = opcodes::all::OP_RETURN_211;
-/// The tapscript opcode `OP_CHECKSHRINCSADD` (`0xd4`, redefining `OP_SUCCESS212`).
-pub const OP_CHECKSHRINCSADD: Opcode = opcodes::all::OP_RETURN_212;
 /// The `key_version` of the signature message for an ECC (x-only secp256k1) key.
 pub const P2MR_KEY_VERSION_ECC: u8 = 0x00;
 /// The `key_version` of the signature message for a SHRINCS key.
@@ -278,9 +272,10 @@ impl MrKey {
         }
     }
 
-    /// Whether the key is checked with `OP_CHECKSIG` / `OP_CHECKSIGADD` (secp256k1 and P-521)
-    /// rather than `OP_CHECKSHRINCS` / `OP_CHECKSHRINCSADD`.
-    pub fn uses_checksig(&self) -> bool { !matches!(self, MrKey::Shrincs(..)) }
+    /// Whether the key is checked with `OP_CHECKSIG` / `OP_CHECKSIGADD`.
+    /// Under Hashstone `0xc2` (`bip-tapscript-c2`), all key types (secp256k1, SHRINCS, P-521)
+    /// are dispatched by public key length through `OP_CHECKSIG` / `OP_CHECKSIGADD`.
+    pub fn uses_checksig(&self) -> bool { true }
 
     /// The size of the key as pushed in script, excluding the push opcode.
     pub fn encoded_len(&self) -> usize {
@@ -359,14 +354,10 @@ impl fmt::Debug for MrKey {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { fmt::Display::fmt(self, f) }
 }
 
-// The opcode that checks `key` in a leaf: the first key's opcode, or the `ADD` form after it.
-fn leaf_opcode(key: &MrKey, first: bool) -> Opcode {
-    match (key.uses_checksig(), first) {
-        (true, true) => OP_CHECKSIG,
-        (true, false) => OP_CHECKSIGADD,
-        (false, true) => OP_CHECKSHRINCS,
-        (false, false) => OP_CHECKSHRINCSADD,
-    }
+// Under Hashstone `0xc2`, all key types (32 B secp256k1, 48 B SHRINCS, 66 B P-521) use
+// standard `OP_CHECKSIG` (first key) and `OP_CHECKSIGADD` (subsequent keys).
+fn leaf_opcode(_key: &MrKey, first: bool) -> Opcode {
+    if first { OP_CHECKSIG } else { OP_CHECKSIGADD }
 }
 
 fn leaf_script_size(encoded_lens: impl Iterator<Item = usize>, k: Option<usize>) -> usize {
@@ -459,8 +450,10 @@ impl MrLeaf {
     /// Whether this is a `pk_mr` leaf, as opposed to a `multi_mr` leaf.
     pub fn is_single(&self) -> bool { self.k.is_none() }
 
-    /// The tapscript leaf version of this leaf (`0xc0`).
-    pub fn leaf_version(&self) -> LeafVersion { LeafVersion::TapScript }
+    /// The Hashstone tapscript leaf version of this leaf (`0xc2`).
+    pub fn leaf_version(&self) -> LeafVersion {
+        LeafVersion::from_consensus(P2MR_LEAF_VERSION).expect("0xc2 is a valid leaf version")
+    }
 
     /// The size in bytes of the leaf script.
     pub fn script_size(&self) -> usize {
@@ -699,12 +692,12 @@ pub fn is_p2mr(script_pubkey: &Script) -> bool {
     bytes.len() == 34 && bytes[0] == 0x52 && bytes[1] == 0x20
 }
 
-/// Checks that a serialized control block proves that `script` is a `0xc0` leaf of the P2MR
+/// Checks that a serialized control block proves that `script` is a `0xc2` leaf of the P2MR
 /// output `script_pubkey`, and returns the leaf hash.
 ///
-/// Returns `None` if the output is not P2MR, if the control block is malformed (`first != 0xc1`,
+/// Returns `None` if the output is not P2MR, if the control block is malformed (`first != 0xc3`,
 /// branch length not a multiple of 32, or depth above [`MR_MAX_DEPTH`]), or if the Merkle root
-/// does not match. Single-leaf trees (`control_block == [0xc1]`, depth `0`) are valid.
+/// does not match. Single-leaf trees (`control_block == [0xc3]`, depth `0`) are valid.
 pub fn verify_p2mr_commitment(
     script_pubkey: &Script,
     script: &Script,
@@ -717,7 +710,9 @@ pub fn verify_p2mr_commitment(
     if first != P2MR_CONTROL_BYTE || branch.len() % 32 != 0 || branch.len() / 32 > MR_MAX_DEPTH {
         return None;
     }
-    let leaf_hash = TapLeafHash::from_script(script, LeafVersion::TapScript);
+    let leaf_ver =
+        LeafVersion::from_consensus(P2MR_LEAF_VERSION).expect("0xc2 is a valid leaf version");
+    let leaf_hash = TapLeafHash::from_script(script, leaf_ver);
     let mut node = TapNodeHash::from(leaf_hash);
     for sibling in branch.chunks_exact(32) {
         node = TapNodeHash::from_node_hashes(node, TapNodeHash::from_slice(sibling).ok()?);
@@ -1421,23 +1416,24 @@ mod tests {
 
     #[test]
     fn leaf_scripts() {
+        let leaf_ver_c2 = LeafVersion::from_consensus(P2MR_LEAF_VERSION).unwrap();
         let s = format!("pk_mr(shrincs({}))", shrincs(0xab));
         let leaf = MrLeaf::from_str(&s).unwrap();
         assert_eq!(leaf.to_string(), s);
-        assert_eq!(leaf.leaf_version(), LeafVersion::TapScript);
+        assert_eq!(leaf.leaf_version(), leaf_ver_c2);
         assert_eq!(leaf.keys()[0].key_version(), P2MR_KEY_VERSION_SHRINCS);
         let script = leaf.encode();
-        // <48-byte key> OP_CHECKSHRINCS
+        // <48-byte key> OP_CHECKSIG (dispatched by length in 0xc2)
         assert_eq!(script.len(), 1 + 48 + 1);
         assert_eq!(script.as_bytes()[..2], [48, 0xab]);
-        assert_eq!(script.as_bytes()[49], OP_CHECKSHRINCS.to_u8());
+        assert_eq!(script.as_bytes()[49], OP_CHECKSIG.to_u8());
         assert_eq!(script.len(), leaf.script_size());
         assert_eq!(MrLeaf::parse_script(&script), Some(leaf));
 
         let s = format!("pk_mr({})", SECP_1);
         let leaf = MrLeaf::from_str(&s).unwrap();
         assert_eq!(leaf.to_string(), s);
-        assert_eq!(leaf.leaf_version(), LeafVersion::TapScript);
+        assert_eq!(leaf.leaf_version(), leaf_ver_c2);
         assert_eq!(leaf.keys()[0].key_version(), P2MR_KEY_VERSION_ECC);
         let script = leaf.encode();
         // <32-byte key> OP_CHECKSIG
@@ -1463,34 +1459,24 @@ mod tests {
         assert_eq!(script.len(), leaf.script_size());
         assert_eq!(MrLeaf::parse_script(&script), Some(leaf));
 
-        // Mismatched key lengths and opcodes are rejected by parse_script.
+        // Legacy OP_CHECKSHRINCS* (0xd2 / 0xd4) opcodes are rejected under 0xc2.
         let bad_ecc = script::Builder::new()
             .push_slice(XOnlyPublicKey::from_str(SECP_1).unwrap().serialize())
-            .push_opcode(OP_CHECKSHRINCS)
+            .push_opcode(bitcoin::opcodes::all::OP_RETURN_210)
             .into_script();
         assert_eq!(MrLeaf::parse_script(&bad_ecc), None);
 
         let bad_shrincs = script::Builder::new()
             .push_slice([1u8; SHRINCS_PUBLIC_KEY_SIZE])
-            .push_opcode(OP_CHECKSIG)
+            .push_opcode(bitcoin::opcodes::all::OP_RETURN_210)
             .into_script();
         assert_eq!(MrLeaf::parse_script(&bad_shrincs), None);
-
-        let bad_mixed_1 = script::Builder::new()
-            .push_slice(XOnlyPublicKey::from_str(SECP_1).unwrap().serialize())
-            .push_opcode(OP_CHECKSIG)
-            .push_slice([1u8; SHRINCS_PUBLIC_KEY_SIZE])
-            .push_opcode(OP_CHECKSIGADD)
-            .push_int(1)
-            .push_opcode(OP_NUMEQUAL)
-            .into_script();
-        assert_eq!(MrLeaf::parse_script(&bad_mixed_1), None);
 
         let bad_mixed_2 = script::Builder::new()
             .push_slice(XOnlyPublicKey::from_str(SECP_1).unwrap().serialize())
             .push_opcode(OP_CHECKSIG)
-            .push_slice(XOnlyPublicKey::from_str(SECP_2).unwrap().serialize())
-            .push_opcode(OP_CHECKSHRINCSADD)
+            .push_slice([1u8; SHRINCS_PUBLIC_KEY_SIZE])
+            .push_opcode(bitcoin::opcodes::all::OP_RETURN_212)
             .push_int(1)
             .push_opcode(OP_NUMEQUAL)
             .into_script();
@@ -1602,11 +1588,11 @@ mod tests {
             .to_string()
             .starts_with("bc1z"));
 
-        // Each control block uses 0xc1 and proves its leaf.
+        // Each control block uses 0xc3 (leaf version 0xc2 | 1) and proves its leaf.
         for info in &leaves {
             let cb = &info.control_block;
             assert_eq!(cb.len(), 1 + 32 * info.depth);
-            assert_eq!(cb[0], 0xc1);
+            assert_eq!(cb[0], 0xc3);
             assert_eq!(
                 verify_p2mr_commitment(&spk, &info.script, cb),
                 Some(info.leaf_hash)
@@ -1671,7 +1657,7 @@ mod tests {
 
         use crate::psbt::{PsbtExt, PsbtInputExt, PsbtOutputExt};
 
-        // Single-leaf PSBT update and finalize (depth 0, control block [0xc1]).
+        // Single-leaf PSBT update and finalize (depth 0, control block [0xc3]).
         let single_desc =
             Descriptor::<DescriptorPublicKey>::from_str(&format!("mr(pk_mr({}))", SECP_1))
                 .unwrap();
@@ -1694,7 +1680,7 @@ mod tests {
             _ => unreachable!(),
         };
         let single_leaf = &single_mr.leaves()[0];
-        assert_eq!(single_leaf.control_block, vec![0xc1]);
+        assert_eq!(single_leaf.control_block, vec![0xc3]);
         let secp = bitcoin::secp256k1::Secp256k1::verification_only();
         single_psbt.inputs[0].proprietary.insert(
             single_leaf.leaf.keys()[0].psbt_sig_key(&single_leaf.leaf_hash),
@@ -1707,7 +1693,7 @@ mod tests {
                 .as_ref()
                 .unwrap()
                 .to_vec(),
-            [vec![4; 64], single_leaf.script.to_bytes(), vec![0xc1]]
+            [vec![4; 64], single_leaf.script.to_bytes(), vec![0xc3]]
         );
 
         let s = format!(
@@ -1753,15 +1739,15 @@ mod tests {
                 Some(info.leaf_hash)
             );
         }
-        // Reject wrong control blocks, unset parity bit, non-0xc0 leaf versions, or wrong length.
+        // Reject wrong control blocks, unset parity bit, non-0xc2 leaf versions, or wrong length.
         assert_eq!(verify_p2mr_commitment(&spk, &leaves[0].script, &leaves[1].control_block), None);
-        assert_eq!(verify_p2mr_commitment(&spk, &leaves[0].script, &[0xc0]), None);
+        assert_eq!(verify_p2mr_commitment(&spk, &leaves[0].script, &[0xc2]), None);
         let mut bad_cb = leaves[0].control_block.clone();
-        bad_cb[0] = 0xc3;
+        bad_cb[0] = 0xc1;
         assert_eq!(verify_p2mr_commitment(&spk, &leaves[0].script, &bad_cb), None);
         bad_cb[0] = 0xc5;
         assert_eq!(verify_p2mr_commitment(&spk, &leaves[0].script, &bad_cb), None);
-        bad_cb[0] = 0xc1;
+        bad_cb[0] = 0xc3;
         bad_cb.push(0);
         assert_eq!(verify_p2mr_commitment(&spk, &leaves[0].script, &bad_cb), None);
 
@@ -2059,10 +2045,10 @@ mod p521_tests {
             "length prefix, signature, sighash type byte"
         );
 
-        // A P-521 key under OP_CHECKSHRINCS is not a template leaf.
+        // A P-521 key under legacy OP_CHECKSHRINCS (0xd2) is not a template leaf.
         let bad = script::Builder::new()
             .push_slice(pk.to_bytes())
-            .push_opcode(OP_CHECKSHRINCS)
+            .push_opcode(bitcoin::opcodes::all::OP_RETURN_210)
             .into_script();
         assert_eq!(MrLeaf::parse_script(&bad), None);
 
