@@ -74,6 +74,28 @@ cargo test --workspace --features p521-draft4
 
 `tests/p2mr_p521.rs` checks P-521 keys: libp521 HD and signature vectors for the draft built, bip-p521-schnorr's vectors and the reference implementation's P2MR consensus vectors under draft 4, per-address keys, and PSBT spends through the P-521 and ECC leaves of the three-leaf descriptor. See `tests/data/p521/README.md` for where the vectors come from.
 
+The [Core RPC test](tests/p2mr_p521_core.rs) starts a fresh regtest node with
+P2P disabled and standard relay policy enabled. Point `P521_BITCOIND` at a
+`bitcoind` built from [SHRINCSnet #120](https://github.com/shrincsnet/bitcoin-dev/pull/120)
+at [dce96a59](https://github.com/shrincsnet/bitcoin-dev/tree/dce96a5918a795d4e46e14d90bab58685b46ff9e).
+The node can be built without wallet support.
+
+```sh
+export P521_BITCOIND=/path/to/build/bin/bitcoind
+cargo test --features p521-draft4 --test p2mr_p521_core -- --ignored
+cargo test --test p2mr_p521_core -- --ignored
+cargo test --features p521-hd-draft4 --test p2mr_p521_core -- --ignored
+```
+
+The test sets P2MR and HashCover to height 1 and P-521 to height 105.
+Before activation, mempool policy refuses the P-521 spend. After activation,
+draft 4 must confirm and both draft 6 signing configurations must fail the
+signature size check. These heights are local to the test.
+
+The draft 4 run also spends a separate two-leaf wallet through a
+`multi_mr(3,...)` fallback. Three signers exchange serialized PSBTs.
+The fallback requires secp256k1, P-521 and stateless SHRINCS together.
+
 `tests/p2mr_p521_regtest.rs` (ignored by default, `--features p521-draft4`) spends through all three leaves on an rbitcoin regtest node that enforces P-521 keys, and `tests/p2mr_shrincsnet.rs` (ignored by default) spends from a funded wallet on [SHRINCSnet](https://shrincsnet.com/): ECC and SHRINCS spends are accepted, and the P-521 spend is refused as non-standard, because SHRINCSnet does not enforce bip-p521-tapscript. `examples/shrincsnet.rs` is a small command-line wallet for SHRINCSnet. The file headers say how to run them.
 
 `tests/p2mr_vectors.rs` and `crates/shrincs/tests/node_vectors.rs` check addresses, signature hashes and signatures against the Hashcover node's test vectors. `tests/p2mr.rs` spends both paths through a PSBT. See `tests/data/README.md` for where the vectors come from.
