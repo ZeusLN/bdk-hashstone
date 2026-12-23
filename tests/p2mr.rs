@@ -1,7 +1,6 @@
 //! End-to-end PSBT spend tests for hashcover Pay-to-Merkle-Root outputs.
 
 use bdk_wallet::bitcoin::hashes::Hash as _;
-use bdk_wallet::bitcoin::opcodes::all::OP_CHECKSIG;
 use bdk_wallet::bitcoin::secp256k1::{Keypair, Secp256k1};
 use bdk_wallet::bitcoin::sighash::Prevouts;
 use bdk_wallet::bitcoin::taproot::{LeafVersion, TapLeafHash};
@@ -222,10 +221,10 @@ fn invalid_p2mr_spends_return_expected_errors() {
         check_mutated(&ecc_tx, &ecc_prevouts, &|w| w[2][0] &= !1),
         Err(VerifyError::InvalidCommitment)
     );
-    // Witness item of 521 bytes in an ECC-only leaf.
+    // Witness item of 6001 bytes exceeds the 6000-byte 0xc2 stack element limit.
     assert_eq!(
-        check_mutated(&ecc_tx, &ecc_prevouts, &|w| w[0] = vec![0u8; 521]),
-        Err(VerifyError::StackElementTooLarge(521))
+        check_mutated(&ecc_tx, &ecc_prevouts, &|w| w[0] = vec![0u8; 6001]),
+        Err(VerifyError::StackElementTooLarge(6001))
     );
 
     // SHRINCS signature with a byte changed.
@@ -236,10 +235,9 @@ fn invalid_p2mr_spends_return_expected_errors() {
 
     // SHRINCS signature made with key_version 0x00.
     let shrincs_items = shrincs_tx.input[0].witness.to_vec();
-    let shrincs_leaf_hash = TapLeafHash::from_script(
-        Script::from_bytes(&shrincs_items[1]),
-        LeafVersion::TapScript,
-    );
+    let leaf_ver_c2 = LeafVersion::from_consensus(p2mr::P2MR_LEAF_VERSION).unwrap();
+    let shrincs_leaf_hash =
+        TapLeafHash::from_script(Script::from_bytes(&shrincs_items[1]), leaf_ver_c2);
     let msg_kv0 = p2mr::p2mr_sighash(
         &shrincs_tx,
         0,
@@ -281,11 +279,11 @@ fn invalid_p2mr_spends_return_expected_errors() {
         Err(VerifyError::InvalidShrincsSignature(0))
     );
 
-    // Leaf script `<48-byte key> OP_CHECKSIG` committed in a P2MR output.
+    // Leaf script `<48-byte key> OP_RETURN_210` (legacy OP_CHECKSHRINCS 0xd2) committed in 0xc2.
     let mut bad_script = ScriptBuf::new();
     bad_script.push_slice(shrincs_sk.public_key().as_bytes());
-    bad_script.push_opcode(OP_CHECKSIG);
-    let bad_leaf_hash = TapLeafHash::from_script(&bad_script, LeafVersion::TapScript);
+    bad_script.push_opcode(bdk_wallet::bitcoin::opcodes::all::OP_RETURN_210);
+    let bad_leaf_hash = TapLeafHash::from_script(&bad_script, leaf_ver_c2);
     let bad_prevout = TxOut {
         value: Amount::from_sat(50_000),
         script_pubkey: ScriptBuf::new_witness_program(

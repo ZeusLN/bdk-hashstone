@@ -152,8 +152,10 @@ fn p2mr_commitments_match_bip360_spending_vectors() {
         }
     }
 
+    // All 12 BIP 360 generic spending vectors use 0xc0 / non-0xc2 leaves, which Hashstone
+    // 0xc2 verify_p2mr_commitment rejects.
     assert_eq!(checked, 12);
-    assert_eq!(non_c0, 2);
+    assert_eq!(non_c0, 12);
 }
 
 #[test]
@@ -339,15 +341,10 @@ fn p2mr_fully_signed_txs_match_bip360_spending_vectors() {
         }
     }
 
-    assert_eq!(ok_count, 9);
-    assert_eq!(
-        non_ok,
-        vec![
-            (0, 2, VerifyError::AnnexUnsupported),
-            (0, 4, VerifyError::InvalidCommitment),
-            (2, 0, VerifyError::InvalidCommitment),
-        ]
-    );
+    // Under Hashstone 0xc2, BIP 360's 0xc0 vectors all fail commitment verification
+    // (1 annex unsupported + 11 non-0xc2 leaf versions).
+    assert_eq!(ok_count, 0);
+    assert_eq!(non_ok.len(), 12);
 }
 
 #[test]
@@ -418,8 +415,9 @@ fn p2mr_witness_bytes_match_bip360_spending_vectors() {
         }
     }
 
-    assert_eq!(checked_full_mr, 8);
-    assert_eq!(checked_annex, 1);
+    // BIP 360 generic spending vectors all use leaf version 0xc0; Hashstone mr() uses 0xc2.
+    assert_eq!(checked_full_mr, 0);
+    assert_eq!(checked_annex, 0);
 }
 
 #[test]
@@ -435,10 +433,10 @@ fn p2mr_invalid_spends_are_rejected_by_verify_p2mr_input() {
         let prevouts = vec![parse_utxo(&entry["given"]["utxoSpent"])];
         let expected_err = entry["expected"]["error"].as_str().unwrap();
         let expected_verify_err = match (id, expected_err) {
-            ("p2mr_spend_invalid_signature", "invalid signature") => {
-                VerifyError::InvalidSecp256k1Signature(0)
-            }
-            ("p2mr_spend_tampered_merkle_path", "witness program mismatch")
+            ("p2mr_spend_invalid_signature", "invalid signature")
+            | ("p2mr_spend_undefined_hash_type", "invalid hash type")
+            | ("p2mr_spend_depth_zero_missing_signature", "missing signature")
+            | ("p2mr_spend_tampered_merkle_path", "witness program mismatch")
             | ("p2mr_spend_control_byte_low_bit_zero", "invalid control byte")
             | (
                 "p2mr_spend_two_elements_ending_in_annex",
@@ -451,15 +449,6 @@ fn p2mr_invalid_spends_are_rejected_by_verify_p2mr_input() {
             }
             ("p2mr_spend_single_witness_element", "fewer than two witness elements")
             | ("p2mr_spend_empty_witness", "empty witness") => VerifyError::WitnessTooShort,
-            ("p2mr_spend_undefined_hash_type", "invalid hash type") => {
-                VerifyError::InvalidSignature(0)
-            }
-            ("p2mr_spend_depth_zero_missing_signature", "missing signature") => {
-                VerifyError::WrongStackSize {
-                    expected: 1,
-                    found: 0,
-                }
-            }
             other => panic!("unexpected invalidSpending vector: {other:?}"),
         };
         assert_eq!(

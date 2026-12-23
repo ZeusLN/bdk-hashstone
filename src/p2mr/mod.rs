@@ -64,13 +64,13 @@ use bitcoin::sighash::{Prevouts, SighashCache};
 use bitcoin::taproot::{TAPROOT_ANNEX_PREFIX, TapLeafHash};
 use bitcoin::{Psbt, Script, TapSighashType, Transaction, TxOut};
 pub use miniscript::descriptor::mr::{
-    MR_MAX_DEPTH, MR_MAX_KEYS, OP_CHECKSHRINCS, OP_CHECKSHRINCSADD, OP_CHECKSHRINCSVERIFY,
-    P2MR_CONTROL_BYTE, P2MR_KEY_VERSION_ECC, P2MR_KEY_VERSION_P521, P2MR_KEY_VERSION_SHRINCS,
-    P2MR_LEAF_VERSION, P521_PUBLIC_KEY_SIZE, P521_SIGNATURE_SIZE, PSBT_P2MR_LEAF_SCRIPT_SUBTYPE,
-    PSBT_P2MR_P521_ORIGIN_SUBTYPE, PSBT_P2MR_PREFIX, PSBT_P2MR_SIG_SUBTYPE,
-    SECP256K1_PUBLIC_KEY_SIZE, SECP256K1_SIGNATURE_SIZE, SHRINCS_MAX_SIGNATURE_SIZE,
-    SHRINCS_MIN_SIGNATURE_SIZE, SHRINCS_PUBLIC_KEY_SIZE, decode_p521_origin, encode_p521_origin,
-    is_p2mr, psbt_leaf_script_key, psbt_p521_origin_key, verify_p2mr_commitment,
+    MR_MAX_DEPTH, MR_MAX_KEYS, P2MR_CONTROL_BYTE, P2MR_KEY_VERSION_ECC, P2MR_KEY_VERSION_P521,
+    P2MR_KEY_VERSION_SHRINCS, P2MR_LEAF_VERSION, P521_PUBLIC_KEY_SIZE, P521_SIGNATURE_SIZE,
+    PSBT_P2MR_LEAF_SCRIPT_SUBTYPE, PSBT_P2MR_P521_ORIGIN_SUBTYPE, PSBT_P2MR_PREFIX,
+    PSBT_P2MR_SIG_SUBTYPE, SECP256K1_PUBLIC_KEY_SIZE, SECP256K1_SIGNATURE_SIZE,
+    SHRINCS_MAX_SIGNATURE_SIZE, SHRINCS_MIN_SIGNATURE_SIZE, SHRINCS_PUBLIC_KEY_SIZE,
+    decode_p521_origin, encode_p521_origin, is_p2mr, psbt_leaf_script_key, psbt_p521_origin_key,
+    verify_p2mr_commitment,
 };
 pub use miniscript::descriptor::p521::{
     P521_DRAFT, P521_HARDENED, P521_HD_DRAFT, P521DescriptorKey, P521KeyOrigin, P521Pk, P521Xpub,
@@ -90,7 +90,7 @@ const SHRINCS_CONTEXT: &[u8] = b"bitcoin/tapscript";
 /// The signature operations validation weight cost of one ECC signature check, as in BIP 342.
 pub const SIGOPS_COST: i64 = 50;
 
-const VALIDATION_WEIGHT_SHRINCS_STATEFUL: i64 = 75;
+const VALIDATION_WEIGHT_SHRINCS_STATEFUL: i64 = 160;
 const VALIDATION_WEIGHT_SHRINCS_STATELESS: i64 = 750;
 
 /// The validation weight cost of one non-empty P-521 signature check.
@@ -160,7 +160,10 @@ pub fn leaf_witness_weight(info: &MrLeafInfo<'_>, shrincs_sig_size: usize) -> bi
     bitcoin::Weight::from_wu(wu as u64)
 }
 
-/// The maximum stack element size in a leaf without `OP_CHECKSHRINCS*`, as in BIP 342.
+/// The maximum stack element size in a Hashstone `0xc2` tapscript leaf (`bip-tapscript-c2`).
+pub const P2MR_MAX_STACK_ELEMENT_SIZE: usize = 6_000;
+
+/// Legacy alias retained for callers referencing the BIP 342 `0xc0` limit.
 pub const P2MR_ECC_MAX_STACK_ELEMENT_SIZE: usize = 520;
 
 /// A single-address P2MR descriptor with two depth-1 leaves, ECC first:
@@ -882,7 +885,7 @@ pub enum VerifyError {
         /// The number of elements before the script.
         found: usize,
     },
-    /// A witness element exceeds 520 bytes in a leaf without `OP_CHECKSHRINCS*`.
+    /// A witness element exceeds the 6,000-byte stack element limit of leaf version `0xc2`.
     StackElementTooLarge(usize),
     /// The signature for the key at this position of the leaf has the wrong size or an invalid
     /// sighash type, or its signature message cannot be computed (`SIGHASH_SINGLE` without a
@@ -1011,10 +1014,9 @@ pub fn verify_p2mr_input(
     let leaf = MrLeaf::parse_script(script).ok_or(VerifyError::UnsupportedScript)?;
 
     let stack = &items[..items.len() - 2];
-    if leaf.keys().iter().all(|key| key.shrincs().is_none())
-        && let Some(item) = stack
-            .iter()
-            .find(|item| item.len() > P2MR_ECC_MAX_STACK_ELEMENT_SIZE)
+    if let Some(item) = stack
+        .iter()
+        .find(|item| item.len() > P2MR_MAX_STACK_ELEMENT_SIZE)
     {
         return Err(VerifyError::StackElementTooLarge(item.len()));
     }
@@ -1151,7 +1153,8 @@ mod test {
         ];
         let prevouts = Prevouts::All(&prevouts);
         let script = ScriptBuf::from(vec![0xac]);
-        let lh = TapLeafHash::from_script(&script, LeafVersion::TapScript);
+        let leaf_ver = LeafVersion::from_consensus(P2MR_LEAF_VERSION).unwrap();
+        let lh = TapLeafHash::from_script(&script, leaf_ver);
         let ecc_key = MrKey::Ecc(
             "79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798"
                 .parse()

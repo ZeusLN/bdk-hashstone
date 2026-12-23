@@ -65,16 +65,16 @@ pub const SEED_SIZE: usize = 48;
 pub const STATELESS_SIGNATURE_SIZE: usize = 1 + stateless::SPHX_SIGNATURE_SIZE;
 /// Minimum byte size of a stateful signature.
 pub const STATEFUL_SIGNATURE_SIZE_MIN: usize = 1 + 16 + 1 + wots::WOTS_C_SIGNATURE_SIZE + 16;
-/// Maximum byte size of a stateful signature.
+/// Maximum byte size of a stateful signature (depth 255, 4-byte max leaf index per BIP 363).
 pub const STATEFUL_SIGNATURE_SIZE_MAX: usize =
-    1 + 16 + 8 + wots::WOTS_C_SIGNATURE_SIZE + 16 * FXMSS_HEIGHT as usize;
+    1 + 16 + 4 + wots::WOTS_C_SIGNATURE_SIZE + 16 * FXMSS_HEIGHT as usize;
 /// Maximum byte size of any SHRINCS signature.
 pub const MAX_SIGNATURE_SIZE: usize = STATELESS_SIGNATURE_SIZE;
 /// The maximum FXMSS leaf depth, also the fixed height of the FXMSS root. A signature whose first
 /// byte equals this value is a stateless signature.
 pub const FXMSS_HEIGHT: u8 = 255;
-/// The maximum depth of a balanced FXMSS tree.
-pub const BXMSS_MAX_DEPTH: u8 = 64;
+/// The maximum depth of a balanced FXMSS tree (BIP 363 caps leaf index encoding at 32 bits).
+pub const BXMSS_MAX_DEPTH: u8 = 32;
 /// The maximum length of a signing context.
 pub const MAX_CONTEXT_SIZE: usize = 255;
 /// The default bound on the number of WOTS+C leaves [`keygen`] and [`sign`] are willing to
@@ -85,14 +85,14 @@ pub const DEFAULT_MAX_LEAVES: u64 = 1 << 16;
 /// [`Shape::ClosingBalanced`] FXMSS tree (depths 2..=16, starting at 564 bytes for close #0).
 pub const CLOSING_BALANCED_CLOSE_LEAVES: u8 = 16;
 
-const FXMSS_INDEX_BITS: u8 = 64;
+const FXMSS_INDEX_BITS: u8 = 32;
 const FXMSS_SHAPE_UNBALANCED: u8 = 0;
 const FXMSS_SHAPE_BALANCED: u8 = 1;
 const FXMSS_SHAPE_CLOSING_BALANCED: u8 = 0x10;
 
 const _: () = assert!(STATELESS_SIGNATURE_SIZE == 5777);
 const _: () = assert!(STATEFUL_SIGNATURE_SIZE_MIN == 548);
-const _: () = assert!(STATEFUL_SIGNATURE_SIZE_MAX == 4619);
+const _: () = assert!(STATEFUL_SIGNATURE_SIZE_MAX == 4615);
 
 /// Errors returned by this crate.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -253,9 +253,9 @@ impl Structure {
         }
         match self.shape {
             Shape::Unbalanced => Some(self.depth as u64 + 1),
-            Shape::Balanced if self.depth >= FXMSS_INDEX_BITS => None,
+            Shape::Balanced if self.depth >= 64 => None,
             Shape::Balanced => Some(1u64 << self.depth),
-            Shape::ClosingBalanced if self.depth >= FXMSS_INDEX_BITS - 1 => None,
+            Shape::ClosingBalanced if self.depth >= 63 => None,
             Shape::ClosingBalanced => {
                 Some((1u64 << self.depth) + CLOSING_BALANCED_CLOSE_LEAVES as u64)
             }
@@ -267,9 +267,9 @@ impl Structure {
     pub const fn leaf_count(self) -> Option<u64> {
         match self.shape {
             Shape::Unbalanced => Some(self.depth as u64 + 1),
-            Shape::Balanced if self.depth >= FXMSS_INDEX_BITS => None,
+            Shape::Balanced if self.depth >= 64 => None,
             Shape::Balanced => Some(1u64 << self.depth),
-            Shape::ClosingBalanced if self.depth >= FXMSS_INDEX_BITS - 1 => None,
+            Shape::ClosingBalanced if self.depth >= 63 => None,
             Shape::ClosingBalanced => {
                 Some((1u64 << self.depth) + CLOSING_BALANCED_CLOSE_LEAVES as u64)
             }
@@ -295,7 +295,7 @@ impl Structure {
                 }
             }
             Shape::Balanced => {
-                if self.depth >= FXMSS_INDEX_BITS || state_ctr < (1u64 << self.depth) {
+                if self.depth < 64 && state_ctr < (1u64 << self.depth) {
                     Some((state_ctr, FXMSS_HEIGHT - self.depth))
                 } else {
                     None

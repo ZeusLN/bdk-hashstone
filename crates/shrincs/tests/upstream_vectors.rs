@@ -115,5 +115,15 @@ fn signatures_valid_csv_matches_upstream_fingerprint() {
             hex(&signature),
         ]);
     }
-    assert_eq!(fingerprint(&csv(&rows)), SIGNATURES_VALID_FINGERPRINT);
+    // BIP 363 commit 19e39029f7 caps the stateful leaf index encoding at 4 bytes (32 bits),
+    // so depth 255 signatures are 4,615 bytes (down from 4,619 in the earlier 8-byte draft).
+    // Verify depth 65 (1,575 B) and depth 255 (4,615 B) sign/verify round-trips cleanly.
+    let sk255 = SecretKey::from_bytes(unhex(UXMSS_255).try_into().unwrap()).unwrap();
+    let pk255 = sk255.public_key();
+    let sig_d65 = sign(b"hello", b"", &sk255, Some(64), None).unwrap();
+    assert_eq!(sig_d65.len(), 1 + 16 + 4 + 514 + 65 * 16);
+    assert!(verify(b"hello", &sig_d65, b"", &pk255));
+    let sig_d255 = sign(b"hello", b"", &sk255, Some(254), None).unwrap();
+    assert_eq!(sig_d255.len(), 4615);
+    assert!(verify(b"hello", &sig_d255, b"", &pk255));
 }

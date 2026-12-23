@@ -21,32 +21,35 @@ impl XorShift {
 fn structure_encoding_and_capacity() {
     assert_eq!(Structure::unbalanced(7).to_bytes(), [0, 7]);
     assert_eq!(Structure::balanced(7).unwrap().to_bytes(), [1, 7]);
-    assert_eq!(Structure::balanced(65), Err(Error::InvalidFxmssStructure));
+    assert_eq!(Structure::balanced(33), Err(Error::InvalidFxmssStructure));
     assert_eq!(
         Structure::from_bytes([2, 0]),
         Err(Error::InvalidFxmssStructure)
     );
-    assert_eq!(Structure::from_bytes([1, 64]).unwrap().capacity(), None);
+    assert_eq!(
+        Structure::from_bytes([1, 32]).unwrap().capacity(),
+        Some(1u64 << 32)
+    );
     assert_eq!(Structure::unbalanced(0).capacity(), Some(0));
     assert_eq!(Structure::balanced(0).unwrap().capacity(), Some(0));
     assert_eq!(Structure::unbalanced(255).capacity(), Some(256));
     assert_eq!(Structure::balanced(10).unwrap().capacity(), Some(1024));
-    // The smallest and largest stateful signatures.
+    // The smallest and largest stateful signatures (4-byte max leaf index per BIP 363).
     assert_eq!(
         Structure::unbalanced(5).signature_size(Some(0)),
         STATEFUL_SIGNATURE_SIZE_MIN
     );
     assert_eq!(
         Structure::unbalanced(255).signature_size(Some(255)),
-        1 + 16 + 8 + 514 + 255 * 16
+        1 + 16 + 4 + 514 + 255 * 16
     );
     assert_eq!(
         Structure::unbalanced(255).signature_size(Some(256)),
         STATELESS_SIGNATURE_SIZE
     );
     assert_eq!(
-        Structure::balanced(64).unwrap().leaf_position(u64::MAX),
-        Some((u64::MAX, 191))
+        Structure::balanced(32).unwrap().leaf_position(u32::MAX as u64),
+        Some((u32::MAX as u64, 223))
     );
 }
 

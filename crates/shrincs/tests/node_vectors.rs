@@ -104,9 +104,9 @@ fn parse_vectors(raw: &str) -> Vec<Vector> {
 #[test]
 fn node_vectors_give_the_same_verdict() {
     let entries = parse_vectors(include_str!("data/shrincs_vectors.json"));
-    assert_eq!(entries.len(), 41, "expected 41 vectors");
+    assert_eq!(entries.len(), 44, "expected 44 vectors");
     let valid_count = entries.iter().filter(|e| e.valid).count();
-    assert_eq!(valid_count, 29, "expected 29 valid vectors");
+    assert_eq!(valid_count, 31, "expected 31 valid vectors");
 
     let mut mismatches = Vec::new();
     for entry in &entries {

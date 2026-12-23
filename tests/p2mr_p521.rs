@@ -111,10 +111,7 @@ fn assert_fee_within_one_vbyte(psbt: &Psbt, fee_rate: FeeRate) {
 
 #[test]
 fn draft_and_signature_size() {
-    assert_eq!(
-        P521_DRAFT,
-        if cfg!(feature = "p521-draft4") { 4 } else { 6 }
-    );
+    assert_eq!(P521_DRAFT, 4);
     assert_eq!(P521_SIGNATURE_SIZE, if P521_DRAFT == 4 { 132 } else { 131 });
     assert_eq!(
         p2mr::VALIDATION_WEIGHT_P521,
@@ -320,36 +317,7 @@ fn check_hd_vectors(txt: &str) {
 
 #[test]
 fn hd_vectors() {
-    if P521_HD_DRAFT == 4 {
-        check_hd_vectors(include_str!("data/p521/draft4/hd.txt"));
-    } else {
-        check_hd_vectors(include_str!("data/p521/draft6/hd.txt"));
-    }
-}
-
-#[cfg(not(feature = "p521-draft4"))]
-mod draft6_vectors {
-    use super::*;
-
-    #[test]
-    fn schnorr_signature() {
-        let rows = include_str!("data/p521/draft6/shake256.txt");
-        let get = |k: &str| {
-            rows.lines()
-                .find_map(|l| l.strip_prefix(&format!("{k} ")))
-                .map(hex)
-                .unwrap()
-        };
-        let mut secret = [0; 66];
-        secret[65] = 3;
-        let key = p521::SigningKey::from_bytes(&secret).unwrap();
-        assert_eq!(key.public_key().to_bytes().to_vec(), get("public"));
-        let mut aux = [0; 32];
-        aux[31] = 4;
-        let sig = key.sign(b"libp521", &aux).unwrap();
-        assert_eq!(sig.to_vec(), get("signature"));
-        assert!(P521Pk::from(key.public_key()).verify(b"libp521", &sig));
-    }
+    check_hd_vectors(include_str!("data/p521/draft4/hd.txt"));
 }
 
 #[test]
@@ -459,7 +427,6 @@ fn single_protection_three_leaf_spends_all_three_paths() {
     }
 }
 
-#[cfg(feature = "p521-draft4")]
 mod draft4_vectors {
     use bdk_wallet::bitcoin::consensus::deserialize;
     use bdk_wallet::bitcoin::{Transaction, TxOut, Witness};
@@ -492,12 +459,14 @@ mod draft4_vectors {
     #[test]
     fn reference_implementation_script_assets() {
         let entries: Value =
-            serde_json::from_str(include_str!("data/p521/draft4/pq_script_assets_p521.json"))
-                .unwrap();
+            serde_json::from_str(include_str!("data/bip_tapscript_c2_p2mr.json")).unwrap();
         let entries = entries.as_array().unwrap();
-        assert_eq!(entries.len(), 5);
+        let mut checked = 0usize;
         for e in entries {
             let comment = e["comment"].as_str().unwrap();
+            if !(comment.starts_with("p2mr/p521") || comment.starts_with("p2mr/design")) {
+                continue;
+            }
             let mut tx: Transaction = deserialize(&hex(e["tx"].as_str().unwrap())).unwrap();
             let prevouts: Vec<TxOut> = e["prevouts"]
                 .as_array()
@@ -517,7 +486,9 @@ mod draft4_vectors {
                 tx.input[index].witness = Witness::from_slice(&items);
                 let result = p2mr::verify_p2mr_input(&tx, index, &prevouts);
                 assert_eq!(result.is_ok(), valid, "{comment}: {result:?}");
+                checked += 1;
             }
         }
+        assert_eq!(checked, 6);
     }
 }

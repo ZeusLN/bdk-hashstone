@@ -111,4 +111,4 @@ members = [".", "crates/shrincs"]
 # outputs. This repository's `miniscript` branch is rust-miniscript 12.3.8 with an `mr()`
 # descriptor and P-521 keys; it is pinned here by commit.
 [patch.crates-io]
-miniscript = { git = "https://github.com/ZeusLN/bdk-hashstone", rev = "44ef889c056756ba33de39ffda7307c3f4876b14" }
+miniscript = { git = "https://github.com/ZeusLN/bdk-hashstone", rev = "4686cd7d24af4680753ccf55932dc7a3b58cf461" }
